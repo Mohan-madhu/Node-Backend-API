@@ -9,7 +9,7 @@ const typeMap = {
   imageid:          sql.VarChar,
   name:             sql.NVarChar,
   description:      sql.NVarChar,
-  quantity:         sql.Int,
+  quantity:         sql.NVarChar,
   stock:            sql.Int,
   instock:          sql.Int,
   price:            sql.Decimal(18,2),
@@ -34,7 +34,7 @@ router.get('/', async (req, res, next) => {
     await poolConnect;
     const result = await pool.request()
       .query('SELECT * FROM tbl_products ORDER BY rcm DESC;');
-    res.json(result.recordset);
+      res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -47,10 +47,10 @@ router.get('/:id', async (req, res, next) => {
     const result = await pool.request()
       .input('transid', sql.VarChar, req.params.id)
       .query('SELECT * FROM tbl_products WHERE transid = @transid ORDER BY rcm DESC;');
-    if (result.recordset.length === 0) {
-      return res.status(404).json({ message: 'Not found' });
-    }
-    res.json(result.recordset[0]);
+    // if (result.recordset.length === 0) {
+    //   return res.status(404).json({ message: 'Not found' });
+    // }
+       res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -63,7 +63,7 @@ router.get('/Type/:id', async (req, res, next) => {
     const result = await pool.request()
       .input('typeid', sql.VarChar, req.params.id)
       .query('SELECT * FROM tbl_products WHERE typeid = @typeid ORDER BY rcm DESC;');
-    res.json(result.recordset);
+      res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -76,7 +76,7 @@ router.get('/RelatedProducts/:id', async (req, res, next) => {
     const result = await pool.request()
       .input('categoryid', sql.VarChar, req.params.id)
       .query('SELECT * FROM tbl_products WHERE categoryid = @categoryid ORDER BY transid DESC;');
-    res.json(result.recordset);
+     res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -99,7 +99,7 @@ router.post('/', async (req, res, next) => {
       OUTPUT INSERTED.*
       VALUES (${vals});
     `);
-    res.status(201).json(result.recordset[0]);
+    res.status(201).json(result.recordset);
   } catch (err) {
     next(err);
   }
@@ -116,7 +116,7 @@ router.put('/', async (req, res, next) => {
     const request  = pool.request().input('transid', sql.VarChar, id);
     fields.forEach(f => request.input(f, typeMap[f], req.body[f]));
     const sets     = fields.map(f => `${f} = @${f}`);
-    sets.push('lum = GETDATE()');
+    sets.push('lum = DATEADD(MINUTE, 330, GETUTCDATE())');
     await poolConnect;
     const result   = await request.query(`
       UPDATE tbl_products

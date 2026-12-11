@@ -4,7 +4,7 @@ module.exports = {
   server: process.env.DB_HOST,
   port:   parseInt(process.env.DB_PORT, 10) || 1433,
   options: {
-    encrypt: true,
+    encrypt: false,
     trustServerCertificate: true
   }
 };

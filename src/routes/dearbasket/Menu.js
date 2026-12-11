@@ -7,8 +7,8 @@ router.get('/', async (req, res, next) => {
   try {
     await poolConnect;
     const result = await pool.request()
-      .query('SELECT * FROM tbl_menu;');
-    res.json(result.recordset);
+      .query('SELECT * FROM tbl_menu WHERE isactive = 1 ORDER BY sortorder ASC, rcm DESC;');
+      res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -20,11 +20,11 @@ router.get('/:id', async (req, res, next) => {
     await poolConnect;
     const result = await pool.request()
       .input('transid', sql.VarChar, req.params.id)
-      .query('SELECT * FROM tbl_menu WHERE transid = @transid;');
-    if (result.recordset.length === 0) {
-      return res.status(404).json({ message: 'Not found' });
-    }
-    res.json(result.recordset[0]);
+       .query('SELECT * FROM tbl_menu WHERE transid = @transid AND isactive = 1;');
+    // if (result.recordset.length === 0) {
+    //   return res.status(404).json({ message: 'Not found' });
+    // }
+      res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -53,7 +53,7 @@ router.post('/', async (req, res, next) => {
         VALUES
           (@name, @image, @startcolor, @endcolor, @background, @icon, @rcu);
       `);
-    res.status(201).json(result.recordset[0]);
+    res.status(201).json(result.recordset);
   } catch (err) {
     next(err);
   }

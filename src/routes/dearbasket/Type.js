@@ -8,7 +8,7 @@ router.get('/', async (req, res, next) => {
     await poolConnect;
     const result = await pool.request()
       .query('SELECT * FROM tbl_types;');
-    res.json(result.recordset);
+     res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }
@@ -21,10 +21,10 @@ router.get('/:id', async (req, res, next) => {
     const result = await pool.request()
       .input('categoryid', sql.VarChar, req.params.id)
       .query('SELECT * FROM tbl_types WHERE categoryid = @categoryid;');
-    if (!result.recordset.length) {
-      return res.status(404).json({ message: 'Not found' });
-    }
-    res.json(result.recordset);
+    // if (!result.recordset.length) {
+    //   return res.status(404).json({ message: 'Not found' });
+    // }
+     res.json({Response:result.recordset});
   } catch (err) {
     next(err);
   }

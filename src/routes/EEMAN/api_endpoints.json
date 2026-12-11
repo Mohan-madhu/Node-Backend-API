@@ -1,0 +1,195 @@
+{
+  "basePath": "/EEMAN",
+  "description": "API endpoint documentation for the EEMAN module (matching db_eemanshop schema)",
+  "endpoints": [
+    {
+      "name": "Login",
+      "method": "POST",
+      "path": "/EEMAN/Login",
+      "description": "Authenticate a user using stored procedure sp_UserLogin",
+      "request": {
+        "contentType": "application/json",
+        "bodyExample": {
+          "username": "john.doe@email.com",
+          "password": "hashed_password_here"
+        }
+      },
+      "responseExample": {
+        "success": true,
+        "data": [
+          {
+            "Success": 1,
+            "Message": "Login successful",
+            "LoginID": "...",
+            "Role": "customer",
+            "UserDetails": "{ ... }"
+          }
+        ]
+      },
+      "notes": "Calls stored procedure sp_UserLogin; returns recordset with Success/Message/LoginID/Role/UserDetails"
+    },
+    {
+      "name": "Get Products",
+      "method": "GET",
+      "path": "/EEMAN/Product",
+      "description": "Return list of products",
+      "request": { "contentType": "none" },
+      "responseExample": { "success": true, "data": [ { "productid": "...", "productname": "Chicken" } ], "count": 10 }
+    },
+    {
+      "name": "Get Product By ID",
+      "method": "GET",
+      "path": "/EEMAN/Product/:id",
+      "description": "Return a single product by productid",
+      "params": ["id (productid)"] ,
+      "responseExample": { "success": true, "data": { "productid": "...", "productname": "Chicken" } }
+    },
+    {
+      "name": "Create Product",
+      "method": "POST",
+      "path": "/EEMAN/Product",
+      "description": "Insert a new product",
+      "request": {
+        "contentType": "application/json",
+        "bodyExample": {
+          "productname": "Chicken Breast",
+          "productcategory": "Poultry",
+          "productpriceperkg": 280.00,
+          "productdescription": "Fresh"
+        }
+      },
+      "responseExample": { "success": true, "data": [ { "productid": "...", "productname": "Chicken Breast" } ] }
+    },
+    {
+      "name": "Update Product",
+      "method": "PUT",
+      "path": "/EEMAN/Product",
+      "description": "Update an existing product (supply productid)",
+      "request": { "contentType": "application/json", "bodyExample": { "productid": "prod123", "productpriceperkg": 290.00 } },
+      "responseExample": { "success": true, "message": "Product updated" }
+    },
+    {
+      "name": "Delete Product",
+      "method": "DELETE",
+      "path": "/EEMAN/Product",
+      "description": "Delete product by productid (in body)",
+      "request": { "contentType": "application/json", "bodyExample": { "productid": "prod123" } },
+      "responseExample": { "success": true, "message": "Product deleted" }
+    },
+    {
+      "name": "Get Users",
+      "method": "GET",
+      "path": "/EEMAN/User",
+      "description": "List users",
+      "responseExample": { "success": true, "data": [ { "userid": "...", "firstname": "John" } ], "count": 5 }
+    },
+    {
+      "name": "Get User By ID",
+      "method": "GET",
+      "path": "/EEMAN/User/:id",
+      "description": "Get user by userid",
+      "params": ["id (userid)"],
+      "responseExample": { "success": true, "data": { "userid": "...", "firstname": "John" } }
+    },
+    {
+      "name": "Create User",
+      "method": "POST",
+      "path": "/EEMAN/User",
+      "description": "Create a new user row (link to existing login record via loginid)",
+      "request": { "contentType": "application/json", "bodyExample": { "loginid": "login123", "firstname": "John", "lastname": "Doe", "email": "john@example.com" } },
+      "responseExample": { "success": true, "data": [ { "userid": "..." } ] }
+    },
+    {
+      "name": "Update User",
+      "method": "PUT",
+      "path": "/EEMAN/User",
+      "description": "Update user (supply userid)",
+      "request": { "contentType": "application/json", "bodyExample": { "userid": "user123", "address": "New address" } },
+      "responseExample": { "success": true, "message": "User updated" }
+    },
+    {
+      "name": "Delete User",
+      "method": "DELETE",
+      "path": "/EEMAN/User",
+      "description": "Delete user by userid (in body)",
+      "request": { "contentType": "application/json", "bodyExample": { "userid": "user123" } },
+      "responseExample": { "success": true, "message": "User deleted" }
+    },
+    {
+      "name": "Get Product Stock",
+      "method": "GET",
+      "path": "/EEMAN/ProductStock",
+      "description": "List product stock entries",
+      "responseExample": { "success": true, "data": [ { "stockid": "...", "productid": "..." } ], "count": 10 }
+    },
+    {
+      "name": "Create Product Stock",
+      "method": "POST",
+      "path": "/EEMAN/ProductStock",
+      "description": "Insert a product stock record",
+      "request": { "contentType": "application/json", "bodyExample": { "productid": "prod123", "stockkg": 100.00, "balancestock": 100.00 } },
+      "responseExample": { "success": true, "data": [ { "stockid": "..." } ] }
+    },
+    {
+      "name": "Update Product Stock",
+      "method": "PUT",
+      "path": "/EEMAN/ProductStock",
+      "description": "Update stock record (supply stockid)",
+      "request": { "contentType": "application/json", "bodyExample": { "stockid": "stock123", "balancestock": 80.00 } },
+      "responseExample": { "success": true, "message": "Stock updated" }
+    },
+    {
+      "name": "Images CRUD",
+      "method": "GET/POST/PUT/DELETE",
+      "path": "/EEMAN/Images",
+      "description": "Manage image metadata (image files handled by FileUpload)",
+      "requestExample": { "post": { "parentid": "prod123", "imageurl": "~/Uploads/EEMAN/prod123.jpg", "isprimaryimage": 1 } },
+      "responseExample": { "success": true }
+    },
+    {
+      "name": "Create Order (stored proc)",
+      "method": "POST",
+      "path": "/EEMAN/Orders",
+      "description": "Create an order by calling sp_CreateOrder. Supply JSON array of order items in `orderitems` parameter.",
+      "request": {
+        "contentType": "application/json",
+        "bodyExample": {
+          "customerid": "cust123",
+          "customername": "John Doe",
+          "customerphonenumber": "9876543210",
+          "customeraddress": "123 Main St",
+          "customerlocation": "Ooty",
+          "timeslot": "10:00-12:00",
+          "ordernotes": "No onions",
+          "orderplacedby": "customer",
+          "orderitems": "[ { \"productid\": \"prod123\", \"quantity\": 1.5, \"unit\": \"kg\", \"sizeofcut\": \"medium\" } ]"
+        }
+      },
+      "responseExample": { "success": true, "data": [ { "Message": "Order created successfully", "OrderID": "...", "TotalPrice": 420.00 } ] }
+    },
+    {
+      "name": "Get Order Details",
+      "method": "GET",
+      "path": "/EEMAN/OrderDetails/:orderId",
+      "description": "List sub-order/order details for an order",
+      "params": ["orderId"],
+      "responseExample": { "success": true, "data": [ { "orderdetailsid": "...", "productid": "prod123", "quantity": 1.5 } ] }
+    },
+    {
+      "name": "Create Order Details (batch)",
+      "method": "POST",
+      "path": "/EEMAN/OrderDetails",
+      "description": "Insert one or many order detail rows (array or single object)",
+      "request": { "contentType": "application/json", "bodyExample": [ { "orderid": "order123", "productid": "prod123", "quantity": 1.5, "priceperunit": 280.00 } ] },
+      "responseExample": { "success": true, "message": "Inserted 1", "data": [ { "orderdetailsid": "..." } ] }
+    },
+    {
+      "name": "File Upload",
+      "method": "POST",
+      "path": "/EEMAN/FileUpload",
+      "description": "Multipart/form-data upload. Fields: `path` (optional string), `file` (binary)",
+      "requestExample": "curl -F \"path=subfolder\" -F \"file=@C:/path/to/file.jpg\" http://localhost:3000/EEMAN/FileUpload",
+      "responseExample": { "success": true, "virtualPath": "~/Uploads/EEMAN/subfolder/file.jpg" }
+    }
+  ]
+}
