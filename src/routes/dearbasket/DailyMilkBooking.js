@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { firstMilkDate } = require('./dailyMilkFirstDate');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 // GET all DailyMilkProducts
@@ -285,16 +286,42 @@ router.post('/', async (req, res, next) => {
       });
     }
 
+    // Renewals continue from the previous booking. New subscriptions use IST
+    // at submission even when the customer opened the picker before the cutoff.
+    if (Number(renewal) !== 1) {
+      const earliest = firstMilkDate();
+      const start = String(bookingstartdate).split('T')[0];
+      const parsed = new Date(start);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== start) {
+        return res.status(400).json({ message: 'Invalid Daily Milk start date.' });
+      }
+      if (start < earliest) {
+        return res.status(400).json({
+          message: `Earliest Daily Milk start date is ${earliest}. Please select that date or later.`,
+        });
+      }
+    }
+
     await poolConnect;
 
     const productResult = await pool.request()
       .input('productid', sql.VarChar(sql.MAX), productid)
-      .query('SELECT TOP 1 name, price FROM dbo.tbl_dailymilkproducts WHERE transid = @productid;');
+      .input('userid', sql.VarChar(sql.MAX), userid)
+      .query(`
+        SELECT TOP 1 p.name, p.price, u.milkdeliverytype
+        FROM dbo.tbl_dailymilkproducts p
+        LEFT JOIN dbo.tbl_user u ON u.transid = @userid
+        WHERE p.transid = @productid;
+      `);
     const serverProduct = productResult.recordset?.[0];
     if (!serverProduct) {
       return res.status(400).json({ message: 'The selected Daily Milk product is unavailable.' });
     }
     const serverPrice = Number(serverProduct.price);
+    const assignedSlot = String(serverProduct.milkdeliverytype || '').trim().toLowerCase();
+    const bookingSlot = Number(renewal) === 1 ? deliverytype
+      : assignedSlot === 'morning' ? 'Morning'
+      : assignedSlot === 'evening' ? 'Evening' : deliverytype;
     const serverQuantity = Number(quantity);
     if (!Number.isFinite(serverPrice) || serverPrice <= 0 || !Number.isFinite(serverQuantity) || serverQuantity <= 0) {
       return res.status(400).json({ message: 'Invalid Daily Milk product quantity.' });
@@ -376,7 +403,7 @@ router.post('/', async (req, res, next) => {
       .input('productname', serverProduct.name)
       .input('price', serverPrice)
       .input('quantity', serverQuantity)
-      .input('deliverytype', deliverytype)
+      .input('deliverytype', bookingSlot)
       .input('bookingstartdate', sql.Date, bookingstartdate)
       .input('bookingenddate', sql.Date, bookingenddate)
       .input('payment_status', 'PENDING')
