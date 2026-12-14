@@ -167,7 +167,7 @@ const authorizeRequest = (req, res, next) => {
   ) {
     const allowedRoles = path === "/DailyMilkBooking"
       ? ADMIN
-      : ADMIN_OR_PARTNER;
+      : path === "/DailyMilkBooking/with-delivery-type" ? ADMIN_OR_DELIVERY : ADMIN_OR_PARTNER;
     return roleAllowed(req, allowedRoles)
       ? next()
       : res.status(403).json({ message: "Daily Milk operational access required." });

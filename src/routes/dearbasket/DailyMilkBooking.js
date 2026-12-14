@@ -15,38 +15,43 @@ router.get('/', async (req, res, next) => {
   }
 });
 router.get('/with-delivery-type', async (req, res, next) => {
+  const role = String(req.auth?.role || '').trim().toUpperCase();
+  const partnerId = String(req.auth?.userId || '').trim();
+  const admin = role === 'ADMIN';
+  if (!admin && (!partnerId || !['PARTNER', 'DELIVERYPARTNER'].includes(role))) {
+    return res.status(403).json({ message: 'Daily Milk operational access required.' });
+  }
   try {
     await poolConnect;
-    const result = await pool.request()
-      .query(`SELECT 
-    a.transid,
-    a.bookingid,
-    a.dailymilkregistrationid,
-    a.userid,
-    a.productid,
-    a.productname,
-    a.price,
-    a.quantity,
-    a.bookingstartdate,
-    a.bookingenddate,
-    a.status,
-    a.payment_status,
-    a.payment_mode,
-    a.totalamount,
-    a.paidamount,
-    a.mappedpartnerid,
-    
-    -- Custom value instead of deliverytype
-    coalesce( b.milkdeliverytype,'Not Configured') AS deliverytype
-
-FROM tbl_dailymilkbooking a inner join tbl_user b on a.userid = b.transid 
-`);
+    const request = pool.request();
+    if (!admin) request.input('partnerId', sql.VarChar, partnerId);
+    const result = await request.query(`
+      SELECT b.transid, b.bookingid, b.dailymilkregistrationid, b.userid,
+             b.productid, b.productname, b.price, b.quantity,
+             b.bookingstartdate, b.bookingenddate, b.status, b.payment_status,
+             b.payment_mode, b.totalamount, ISNULL(b.paidamount, 0) AS paidamount,
+             b.mappedpartnerid,
+             COALESCE(NULLIF(LTRIM(RTRIM(b.deliverytype)), ''), u.milkdeliverytype, 'Not Configured') AS deliverytype,
+             CAST(ISNULL(deliveries.litres, 0) * COALESCE(TRY_CONVERT(decimal(18,4), b.price), 0) AS decimal(18,2)) AS received_fullamount
+      FROM dbo.tbl_dailymilkbooking b
+      JOIN dbo.tbl_user u ON u.transid = b.userid
+      OUTER APPLY (
+        SELECT SUM(
+          (COALESCE(TRY_CONVERT(decimal(18,4), s.adjustedquantity), TRY_CONVERT(decimal(18,4), s.quantity), 0)
+           + COALESCE(TRY_CONVERT(decimal(18,4), s.extra), 0))
+        ) AS litres
+        FROM dbo.tbl_dailymilkstatus s
+        WHERE s.dailymilkbookingid = b.transid AND s.cancelled IS NULL
+          AND TRY_CONVERT(int, s.received) = 1
+      ) deliveries
+      ${admin ? '' : 'WHERE b.mappedpartnerid = @partnerId'};
+    `);
+    res.set('Cache-Control', 'no-store');
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
 });
-
 
 router.get('/active-bookings', async (req, res, next) => {
   try {

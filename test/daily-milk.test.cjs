@@ -60,6 +60,15 @@ stub('../src/config/db_dearbasket', {
     return {
       input(key, type, value) { args[key] = value; return this; },
       async query(sql) {
+        if (sql.includes('AS received_fullamount') && sql.includes('OUTER APPLY')) {
+          assert.match(sql, /s.cancelled IS NULL/);
+          assert.match(sql, /TRY_CONVERT\(int, s.received\) = 1/);
+          assert.match(sql, /s.adjustedquantity/);
+          assert.match(sql, /s.extra/);
+          assert.match(sql, /b.deliverytype.*u.milkdeliverytype/);
+          return { recordset: sql.includes('WHERE b.mappedpartnerid = @partnerId')
+            ? rows.filter(r => r.mappedpartnerid === args.partnerId) : rows };
+        }
         if (sql.includes('@existingProductOrderId')) return { recordset: [] };
         if (sql.includes('FROM dbo.tbl_user') && sql.includes('deliveryaddress')) {
           return { recordset: [{ name: 'Customer', deliveryaddress: 'Old address' }] };
@@ -124,6 +133,14 @@ async function call(path, role, id, payload, method = payload ? 'POST' : 'GET') 
 }
 
 const dashboard = '/DailyMilkStatus/Dashboard?from=2026-12-14&to=2026-12-15';
+test('partner milk collections only include the authenticated route', async () => {
+  const path = '/DailyMilkBooking/with-delivery-type?partnerId=p2';
+  for (const role of ['PARTNER', 'DELIVERYPARTNER']) {
+    assert.deepEqual((await call(path, role, 'p1')).body.Response, [rows[0]]);
+  }
+  assert.equal((await call(path, 'USER', 'customer')).status, 403);
+  assert.deepEqual((await call(path, 'ADMIN', 'a')).body.Response, rows);
+});
 test('checkout uses the submitted address and checks eligibility for free delivery', async () => {
   const order = {
     userid: 'customer', productorderid: 'order', rcu: 'customer', deliveryaddress: 'New address',
