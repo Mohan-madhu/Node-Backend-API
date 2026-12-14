@@ -14,6 +14,7 @@ require("dotenv").config();
 const express = require("express");
 const crypto = require("crypto");
 const Razorpay = require("razorpay");
+const checkAssignment = require("./dailyMilkAssignment");
 const { pool, poolConnect, sql } = require("../../config/db_dearbasket");
 const {
   verifyPaymentSignature,
@@ -720,7 +721,13 @@ router.post("/dailymilk-deposit/create-order", async (req, res, next) => {
     if (!profile || ["userid", "name", "dob", "address", "mobile"].some((key) => !String(profile[key] || "").trim())) {
       return res.status(400).json({ message: "Daily Milk registration details are incomplete." });
     }
-    await poolConnect;
+    const assignment = await checkAssignment(req.auth, profile.userid);
+    if (assignment.forbidden) {
+      return res.status(403).json({ message: "Sign in with the account being registered." });
+    }
+    if (!assignment.assigned) {
+      return res.status(409).json({ message: "A delivery partner must be assigned before paying the deposit." });
+    }
     const existing = await pool.request()
       .input("userid", sql.NVarChar(sql.MAX), String(profile.userid))
       .query("SELECT TOP 1 transid FROM dbo.tbl_dailymilkregistration WHERE userid=@userid AND status=1;");

@@ -247,10 +247,15 @@ const authorizeRequest = (req, res, next) => {
       : res.status(403).json({ message: "Admin authorization required." });
   }
 
+  if (/^\/DailyMilkStatus\/Dashboard$/i.test(path)) {
+    return method === "GET" && roleAllowed(req, ADMIN_OR_DELIVERY)
+      ? next()
+      : res.status(403).json({ message: "Admin or delivery partner authorization required." });
+  }
+
   if (
     path === "/DailyMilkBooking/DailyMilkApproval" ||
-    path === "/DailyMilkStatus/DailyMilkAccountsDashboard" ||
-    path === "/DailyMilkStatus/Dashboard"
+    path === "/DailyMilkStatus/DailyMilkAccountsDashboard"
   ) {
     return roleAllowed(req, ADMIN)
       ? next()

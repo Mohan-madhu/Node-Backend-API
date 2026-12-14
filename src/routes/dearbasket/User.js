@@ -1,6 +1,7 @@
 // routes/API/DEARBASKET/User.js
 const express = require('express');
 const router = express.Router();
+const checkAssignment = require('./dailyMilkAssignment');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 
@@ -331,6 +332,19 @@ router.get('/user-details/:userid', async (req, res, next) => {
   }
 });
 
+
+router.get('/daily-milk-partner/:userid', async (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const result = await checkAssignment(req.auth, req.params.userid);
+    if (result.forbidden) {
+      return res.status(403).json({ message: 'Only your own delivery assignment is available.' });
+    }
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.get('/dailymilk-active-check/:userid', async (req, res, next) => {
   try {

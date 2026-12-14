@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { normalizeRole } = require('./auth/jwt');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 // GET all DailyMilkStatus
@@ -72,6 +73,13 @@ router.get('/DailyMilkAccountsDashboard', async (req, res, next) => {
 
 router.get('/Dashboard', async (req, res, next) => {
   try {
+    const role = normalizeRole(req.auth?.role);
+    const partnerId = String(req.auth?.userId || '').trim();
+    const admin = role === 'ADMIN';
+    if (!admin && (!partnerId || !['PARTNER', 'DELIVERYPARTNER'].includes(role))) {
+      return res.status(403).json({ message: 'Dashboard access denied.' });
+    }
+    res.set('Cache-Control', 'no-store');
     await poolConnect;
 
     let { from, to } = req.query;
@@ -87,10 +95,12 @@ router.get('/Dashboard', async (req, res, next) => {
 
     request.input("FromDate", sql.Date, from);
     request.input("ToDate", sql.Date, to);
+    if (!admin) request.input("PartnerId", sql.VarChar, partnerId);
 
     const result = await request.query(`
-      SELECT * 
+      SELECT *
       FROM dbo.fn_DailyMilkDashboard(@FromDate, @ToDate)
+      ${admin ? '' : 'WHERE mappedpartnerid = @PartnerId'}
     `);
 
     res.json({ Response: result.recordset });
