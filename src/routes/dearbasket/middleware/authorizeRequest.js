@@ -262,6 +262,13 @@ const authorizeRequest = (req, res, next) => {
       : res.status(403).json({ message: "Admin authorization required." });
   }
 
+  // Checkout validates ownership and prices before inserting the order and lines.
+  if (/^\/DearKitchen\/Orders\/checkout$/i.test(path) && method === "POST") {
+    return normalizeRole(req.auth?.role) === "USER"
+      ? next()
+      : res.status(403).json({ message: "Customer authorization required." });
+  }
+
   if (path.startsWith("/DearKitchen/Orders") && isMutation(method)) {
     return roleAllowed(req, ADMIN_OR_KITCHEN) || roleAllowed(req, ADMIN_OR_DELIVERY)
       ? next()

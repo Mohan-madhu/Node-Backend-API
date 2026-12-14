@@ -9,6 +9,9 @@ const { randomUUID } = require('node:crypto');
 process.env.JWT_SECRET = randomUUID();
 process.env.RAZORPAY_KEY_ID = 'fixture';
 process.env.RAZORPAY_KEY_SECRET = 'fixture';
+process.env.ORDER_DELIVERY_CHARGE = '20';
+process.env.DEAR_KITCHEN_DELIVERY_CHARGE = '20';
+process.env.DEAR_KITCHEN_TAX_PERCENTAGE = '0';
 function stub(name, exports) {
   require.cache[require.resolve(name)] = { loaded: true, exports };
 }
@@ -18,10 +21,20 @@ let writes = 0;
 let assigned = true;
 let unavailable = false;
 const deliveryDates = [];
+const checkoutLines = [];
+const approvedBookings = [];
 class BookingRequest {
   args = {};
   input(key, ...values) { this.args[key] = values.at(-1); return this; }
   async query(sql) {
+    if (sql.includes('UPDATE b SET status')) {
+      approvedBookings.push(this.args.booking);
+      return { recordset: [{ affected: 1 }] };
+    }
+    if (sql.includes('FROM tbl_dk_orders WITH')) return { recordset: [] };
+    if (sql.includes('AS validationstatus')) return { recordset: [{ validationstatus: 'OK' }] };
+    if (sql.includes('FROM tbl_dk_menuitems')) return { recordset: [{ price: 50, itemname: 'Meal', isveg: 1 }] };
+    if (sql.includes('INSERT INTO tbl_dk_orderitems')) checkoutLines.push(this.args);
     if (sql.includes('INSERT INTO tbl_dailymilkstatus')) deliveryDates.push(this.args.date);
     return { recordset: [this.args] };
   }
@@ -37,7 +50,8 @@ stub('razorpay', class {
 stub('../src/config/db_dearbasket', {
   poolConnect: Promise.resolve(),
   sql: {
-    VarChar: () => {}, NVarChar: () => {}, Date: 'date',
+    VarChar: () => {}, NVarChar: () => {}, Decimal: () => {}, Date: 'date',
+    ISOLATION_LEVEL: { SERIALIZABLE: 4 },
     Request: BookingRequest,
     Transaction: class { begin() {} commit() {} rollback() {} },
   },
@@ -46,6 +60,14 @@ stub('../src/config/db_dearbasket', {
     return {
       input(key, type, value) { args[key] = value; return this; },
       async query(sql) {
+        if (sql.includes('@existingProductOrderId')) return { recordset: [] };
+        if (sql.includes('FROM dbo.tbl_user') && sql.includes('deliveryaddress')) {
+          return { recordset: [{ name: 'Customer', deliveryaddress: 'Old address' }] };
+        }
+        if (sql.includes('b.mappedpartnerid = @partner')) {
+          return { recordset: args.partner === 'p1' ? [{ transid: 'milk' }] : [] };
+        }
+        if (sql.includes('INSERT INTO tbl_product_orders')) return { recordset: [args] };
         if (sql.includes('FROM dbo.tbl_dailymilkproducts')) {
           return { recordset: [{ name: 'Milk', price: 50, milkdeliverytype: 'Evening' }] };
         }
@@ -79,6 +101,8 @@ app.use(require('../src/routes/dearbasket/middleware/authenticate'));
 app.use(require('../src/routes/dearbasket/middleware/authorizeRequest'));
 app.use('/DailyMilkStatus', require('../src/routes/dearbasket/DailyMilkStatus'));
 app.use('/DailyMilkBooking', require('../src/routes/dearbasket/DailyMilkBooking'));
+app.use('/DearKitchen/Orders', require('../src/routes/dearbasket/Dear-Kitchen/DK_Orders'));
+app.use('/ProductOrder', require('../src/routes/dearbasket/ProductOrder'));
 app.use('/User', require('../src/routes/dearbasket/User'));
 app.use('/Payment', require('../src/routes/dearbasket/Payment'));
 app.use((err, req, res, next) => res.status(500).json({ message: err.message }));
@@ -89,17 +113,36 @@ before(async () => {
 });
 after(() => server.close());
 
-async function call(path, role, id, registration) {
+async function call(path, role, id, payload, method = payload ? 'POST' : 'GET') {
   const headers = { 'Content-Type': 'application/json' };
   if (role) headers.Authorization = 'Bearer ' + issueAccessToken({ usertype: role, transid: id });
   const res = await fetch('http://127.0.0.1:' + server.address().port + path, {
-    method: registration ? 'POST' : 'GET', headers,
-    body: registration && JSON.stringify(path === '/DailyMilkBooking' ? registration : { registration }),
+    method, headers,
+    body: payload && JSON.stringify(payload),
   });
   return { status: res.status, body: await res.json() };
 }
 
 const dashboard = '/DailyMilkStatus/Dashboard?from=2026-12-14&to=2026-12-15';
+test('checkout uses the submitted address and checks eligibility for free delivery', async () => {
+  const order = {
+    userid: 'customer', productorderid: 'order', rcu: 'customer', deliveryaddress: 'New address',
+    deliverycity: 'Chennai', deliverystate: 'TN', deliverypincode: '600001',
+    latitude: '13', longitude: '80', orderdata: JSON.stringify([{ orderquantity: 1, price: 50 }]),
+  };
+  const checkout = () => call('/ProductOrder', 'USER', 'customer', order);
+  const fast = await checkout();
+  assert.equal(fast.status, 201, JSON.stringify(fast.body));
+  assert.equal(fast.body.order.deliveryaddress, 'New address');
+  assert.equal(fast.body.order.deliverycharge, 20);
+  order.isdailymilkuser = 1;
+  order.mappedpartnerid = 'other';
+  assert.equal((await checkout()).status, 409);
+  order.mappedpartnerid = 'p1';
+  const milk = await checkout();
+  assert.equal(milk.status, 201);
+  assert.equal(milk.body.order.deliverycharge, 0);
+});
 test('new starts follow IST cutoff, keep assigned shift and allow continuous renewal', async t => {
   const clock = t.mock.method(Date, 'now', () => Date.parse('2026-12-14T15:59:59Z'));
   const book = (start, end, renewal = 0) => call('/DailyMilkBooking', 'USER', 'customer', {
@@ -140,7 +183,32 @@ test('dashboard role restrictions and accounts permissions remain in place', asy
 
 const lookup = '/User/daily-milk-partner/customer';
 const registration = { userid: 'customer', name: 'Test', dob: '1999-01-01', address: 'Test', mobile: '0000000000' };
-const pay = id => call('/Payment/dailymilk-deposit/create-order', 'USER', id, registration);
+const pay = id => call('/Payment/dailymilk-deposit/create-order', 'USER', id, { registration });
+test('customer checkout accepts correct totals and saves one kitchen line', async () => {
+  const path = '/DearKitchen/Orders/checkout';
+  const order = {
+    userid: 'customer', orderid: randomUUID(), kitchenid: 'k', slotid: 's', mealtypeid: 'm',
+    deliveryaddress: 'Test', deliverydate: '2026-12-15', rcu: 'customer',
+    totalamount: 70, items: [{ itemid: 'meal', quantity: 1 }],
+  };
+  assert.equal((await call(path, 'USER', 'other', order)).status, 403);
+  assert.equal((await call(path, 'USER', 'customer', { ...order, totalamount: 50 })).status, 409);
+  const result = await call(path, 'USER', 'customer', order);
+  assert.equal(result.status, 201, JSON.stringify(result.body));
+  assert.equal(result.body.Response.order.orderid, order.orderid);
+  assert.equal(checkoutLines.length, 1);
+  assert.equal(checkoutLines[0].orderid, order.orderid);
+});
+test('milk approval requires the selected booking ID and an admin', async () => {
+  const path = '/DailyMilkBooking/DailyMilkStatusUpdate';
+  const body = { transid: 'registration', userid: 'customer', status: 1 };
+  assert.equal((await call(path, 'ADMIN', 'a', body, 'PUT')).status, 400);
+  body.dailymilkbookingid = 'selected';
+  assert.equal((await call(path, 'USER', 'customer', body, 'PUT')).status, 403);
+  const approved = await call(path, 'ADMIN', 'a', body, 'PUT');
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.deepEqual(approvedBookings, ['selected']);
+});
 test('assignment is private and rechecked before any deposit or gateway order', async () => {
   assert.equal((await call(lookup)).status, 401);
   assert.equal((await call(lookup, 'USER', 'other')).status, 403);

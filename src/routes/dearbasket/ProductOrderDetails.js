@@ -130,16 +130,6 @@ router.post('/', async (req, res, next) => {
     }
 
     await poolConnect;
-    const existingDetailResult = await pool.request()
-      .input('existing_detail_id', sql.VarChar(sql.MAX), productorderdetailsid)
-      .query('SELECT TOP 1 * FROM dbo.tbl_product_order_details WHERE productorderdetailsid = @existing_detail_id;');
-    if (existingDetailResult.recordset?.[0]) {
-      return res.status(200).json({
-        message: 'Order detail already exists.',
-        orderDetail: existingDetailResult.recordset[0],
-        idempotent: true,
-      });
-    }
     if (!variantid) {
       return res.status(400).json({ message: 'A product variant is required.' });
     }
@@ -188,6 +178,21 @@ router.post('/', async (req, res, next) => {
       .input('orderquantity', sql.Int, orderquantity)
       .input('rcu', sql.VarChar(sql.MAX), rcu)
       .query(`
+        SET XACT_ABORT ON;
+        BEGIN TRANSACTION;
+        -- A retried cart may predate persistent line IDs. Match its variant too.
+        IF EXISTS (
+          SELECT 1 FROM dbo.tbl_product_order_details WITH (UPDLOCK, HOLDLOCK)
+          WHERE productorderdetailsid = @productorderdetailsid
+             OR (productorderid = @productorderid AND variantid = @variantid)
+        )
+        BEGIN
+          SELECT TOP 1 *, 1 AS wasExisting FROM dbo.tbl_product_order_details
+          WHERE productorderdetailsid = @productorderdetailsid
+             OR (productorderid = @productorderid AND variantid = @variantid);
+        END
+        ELSE
+        BEGIN
         INSERT INTO tbl_product_order_details
           (productorderdetailsid, productorderid, productid, productname, productcode, 
            shortdescription, fulldescription, isfeatured, isactive, typename, typeid,
@@ -199,8 +204,23 @@ router.post('/', async (req, res, next) => {
            @shortdescription, @fulldescription, @isfeatured, @isactive, @typename, @typeid,
            @categoryname, @categoryid, @sectionname, @sectionid, @menuname, @menuid, @imageurl,
            @variantid, @variantname, @price, @baseprice, @discount, @quantity, @orderquantity, @rcu);
+        END;
+        COMMIT TRANSACTION;
       `);
 
+    const detail = result.recordset[0];
+    if (detail?.wasExisting) {
+      if (detail.productorderid !== productorderid ||
+          String(detail.variantid).toLowerCase() !== String(variantid).toLowerCase() ||
+          Number(detail.orderquantity) !== Number(orderquantity)) {
+        return res.status(409).json({ message: 'Order details changed. Check My Orders before retrying.' });
+      }
+      return res.status(200).json({
+        message: 'Order detail already exists.',
+        orderDetail: detail,
+        idempotent: true,
+      });
+    }
     res.status(201).json({
       message: "Order detail created successfully.",
       orderDetail: result.recordset[0]

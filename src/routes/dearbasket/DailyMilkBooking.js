@@ -81,6 +81,7 @@ router.get('/DailyMilkApproval', async (req, res, next) => {
           a.totalamount,
           a.paidamount,
           a.payment_time,
+          a.transid AS dailymilkbookingid,
           b.transid,
           b.userid,
           b.name,
@@ -731,128 +732,43 @@ router.put('/', async (req, res, next) => {
 });
 
 router.put('/DailyMilkStatusUpdate', async (req, res, next) => {
+  const { transid, userid, dailymilkbookingid, status, luu } = req.body;
+  if (!transid || !userid || !dailymilkbookingid || ![1, 2].includes(status)) {
+    return res.status(400).json({ message: 'Refresh approvals and select a pending booking.' });
+  }
+  const transaction = new sql.Transaction(pool);
   try {
-    const paymentFields = ['payment_status', 'payment_mode', 'totalamount', 'paidamount', 'payment_time'];
-    if (paymentFields.some((field) => req.body[field] !== undefined)) {
-      return res.status(400).json({
-        message: 'Payment state can only be changed by the verified Razorpay payment flow.',
-      });
-    }
-    const id = req.body.transid;
-    const userid = req.body.userid;
-    const dailymilkbookingid = req.body.dailymilkbookingid;
-
-    const allowedFields = [
-      'bookingid',
-      'dailymilkregistrationid',
-      'userid',
-      'productid',
-      'productname',
-      'price',
-      'quantity',
-      'deliverytype',
-      'status',
-      'bookingstartdate',
-      'bookingenddate',
-      // NEW payment fields
-      'payment_status',
-      'payment_mode',
-      'totalamount',
-      'paidamount',
-      'payment_time',
-      //'mappedpartnerid',
-      'luu'
-    ];
-
     await poolConnect;
-    const request1 = pool.request();
-
-
-    const checkResult = await request1
-      .input('userid', userid)
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    const result = await new sql.Request(transaction)
+      .input('booking', sql.VarChar, dailymilkbookingid)
+      .input('registration', sql.VarChar, transid)
+      .input('userid', sql.VarChar, userid)
+      .input('status', sql.Int, status)
+      .input('luu', sql.VarChar, luu || null)
       .query(`
-    SELECT TOP 1 mappedpartnerid
-    FROM tbl_user
-    WHERE transid = @userid
-      AND mappedpartnerid IS NOT NULL
-  `);
-
-
-    if (checkResult.recordset.length === 0) {
-      return res.status(500).json({
-        message: 'The Daily Milk User is not mapped to any partner. Map the user to a partner before updating the booking.'
-      });
+        UPDATE b SET status = @status, luu = @luu, lum = DATEADD(MINUTE,330,GETUTCDATE()),
+          mappedpartnerid = u.mappedpartnerid
+        FROM tbl_dailymilkbooking b JOIN tbl_user u ON u.transid = b.userid
+        WHERE b.transid = @booking AND b.dailymilkregistrationid = @registration
+          AND b.userid = @userid AND b.status = 0
+          AND (@status = 2 OR NULLIF(LTRIM(RTRIM(u.mappedpartnerid)), '') IS NOT NULL);
+        SELECT @@ROWCOUNT AS affected, CASE WHEN @status = 1 AND EXISTS (
+          SELECT 1 FROM tbl_user WHERE transid = @userid AND NULLIF(LTRIM(RTRIM(mappedpartnerid)), '') IS NULL
+        ) THEN 1 ELSE 0 END AS missingPartner;
+      `);
+    if (result.recordset[0].affected !== 1) {
+      await transaction.rollback();
+      const message = result.recordset[0].missingPartner
+        ? 'The Daily Milk user is not mapped to any partner.'
+        : 'Booking no longer pending. Refresh the approval list.';
+      return res.status(409).json({ message });
     }
-
-    // 👇 get the value into a variable
-    const mappedPartnerId = checkResult.recordset[0].mappedpartnerid;
-
-
-    const updates = [];
-    const request = pool.request();
-    request.input('transid', id);
-
-    allowedFields.forEach(f => {
-      if (req.body[f] !== undefined) {
-        updates.push(`${f} = @${f}`);
-        if (f === 'price' || f === 'quantity' || f === 'totalamount' || f === 'paidamount') {
-          request.input(f, req.body[f]);
-        } else if (f === 'bookingstartdate' || f === 'bookingenddate') {
-          request.input(f, req.body[f]);
-        } else if (f === 'payment_time') {
-          request.input(f, req.body[f] ? new Date(req.body[f]) : null);
-        } else {
-          request.input(f, req.body[f]);
-        }
-      }
-    });
-
-    if (updates.length === 0) {
-      return res.status(400).json({ message: 'No valid fields provided to update.' });
-    }
-
-    updates.push('mappedpartnerid = @mappedpartnerid');
-    request.input('mappedpartnerid', mappedPartnerId);
-
-
-    const setClause = updates.join(', ') + ', lum = DATEADD(MINUTE, 330, GETUTCDATE())';
-
-
-
-
-
-
-
-    const result = await request.query(`
-        UPDATE tbl_dailymilkbooking
-        SET ${setClause}
-        WHERE dailymilkregistrationid = @transid;
-        SELECT @@ROWCOUNT AS affected;
-    `);
-
-
-    // ONLY generate orderid when booking is approved
-    if (req.body.status === 1) {
-
-      const request2 = pool.request();
-      request2.input('dailymilkbookingid', dailymilkbookingid);
-
-      await request2.query(`
-  UPDATE dms
-SET dms.mappedpartnerid = dmb.mappedpartnerid
-FROM tbl_dailymilkstatus dms
-JOIN tbl_dailymilkbooking dmb
-    ON dmb.transid = dms.dailymilkbookingid
-   AND CAST(dmb.rcm AS DATE) = CAST(getdate() AS DATE)
-
-   where dms.mappedpartnerid is null
-
-
-  `);
-
-
-      await request2.query(`
-  
+    if (status === 1) {
+      await new sql.Request(transaction).input('booking', sql.VarChar, dailymilkbookingid).query(`
+        UPDATE s SET mappedpartnerid = b.mappedpartnerid
+        FROM tbl_dailymilkstatus s JOIN tbl_dailymilkbooking b ON b.transid = s.dailymilkbookingid
+        WHERE b.transid = @booking;
 ;WITH base AS (
   SELECT
     s.transid,
@@ -862,7 +778,7 @@ JOIN tbl_dailymilkbooking dmb
     RIGHT(s.mappedpartnerid, CHARINDEX('-', REVERSE(s.mappedpartnerid)) - 1) AS partner_code,
     s.rcm
   FROM tbl_dailymilkstatus s
-  WHERE s.mappedpartnerid IS NOT NULL
+  WHERE s.mappedpartnerid IS NOT NULL AND s.dailymilkbookingid = @booking AND s.orderid IS NULL
 ),
 existing_max AS (
   SELECT
@@ -916,28 +832,16 @@ SET s.orderid =
 FROM tbl_dailymilkstatus s
 JOIN pending p ON p.status_pk = s.transid
 WHERE s.orderid IS NULL;
-
-
-
-
-  `);
+      `);
     }
-
-
-
-    if (result.recordset[0].affected === 0) {
-      return res.status(404).json({ message: 'Daily milk booking not found with the provided transid.' });
-    }
-
+    await transaction.commit();
     res.json({ message: 'Daily milk booking updated successfully.' });
-
   } catch (err) {
-    console.error("Error updating daily milk booking:", err);
+    await transaction.rollback().catch(() => {});
     next(err);
   }
 });
 
-// Mark a daily milk booking as paid
 router.put('/DailyMilkMarkPaid', async (req, res, next) => {
   return res.status(410).json({
     message: 'Manual payment marking is disabled. Complete and verify payment through Razorpay.',

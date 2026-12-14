@@ -277,69 +277,171 @@ router.get('/:id', async (req, res, next) => {
 });
 
 // CREATE order
-router.post('/', async (req, res, next) => {
-  try {
-    await poolConnect;
+function validateKitchenDate(request, body) {
+  return request
+    .input('kitchenid', sql.VarChar, body.kitchenid)
+    .input('deliverydate', sql.Date, body.deliverydate)
+    .query(`
+      DECLARE @Today DATE = CONVERT(DATE, SWITCHOFFSET(SYSDATETIMEOFFSET(), '+05:30'));
 
-    const validation = await pool.request()
-  .input('kitchenid', sql.VarChar, req.body.kitchenid)
-  .input('deliverydate', sql.Date, req.body.deliverydate)
-  .query(`
-    DECLARE @Today DATE = CONVERT(DATE, SWITCHOFFSET(SYSDATETIMEOFFSET(), '+05:30'));
-
-    SELECT
-      allowprebooking,
-      CASE
-        WHEN @deliverydate < @Today THEN 'PAST_DATE'
-        WHEN @deliverydate > DATEADD(DAY, 2, @Today) THEN 'BEYOND_LIMIT'
-        WHEN @deliverydate > @Today AND ISNULL(allowprebooking, 0) <> 1 THEN 'PREBOOKING_DISABLED'
-        ELSE 'OK'
-      END AS validationstatus
-    FROM dbo.tbl_dk_kitchens
-    WHERE kitchenid = @kitchenid;
-  `);
-
-const rule = validation.recordset[0];
-if (!rule) return res.status(400).json({ message: 'Kitchen not found.' });
-if (rule.validationstatus !== 'OK') {
-  return res.status(400).json({
-    message:
-      rule.validationstatus === 'PAST_DATE'
-        ? 'Past delivery dates are not allowed.'
-        : rule.validationstatus === 'BEYOND_LIMIT'
-          ? 'Pre-orders are allowed only up to 2 days.'
-          : 'This kitchen does not accept pre-orders.',
-  });
+      SELECT
+        allowprebooking,
+        CASE
+          WHEN @deliverydate < @Today THEN 'PAST_DATE'
+          WHEN @deliverydate > DATEADD(DAY, 2, @Today) THEN 'BEYOND_LIMIT'
+          WHEN @deliverydate > @Today AND ISNULL(allowprebooking, 0) <> 1 THEN 'PREBOOKING_DISABLED'
+          ELSE 'OK'
+        END AS validationstatus
+      FROM dbo.tbl_dk_kitchens
+      WHERE kitchenid = @kitchenid;
+    `);
 }
 
-    const result = await pool.request()
-      .input('userid', sql.VarChar, req.body.userid)
-      .input('kitchenid', sql.VarChar, req.body.kitchenid)
-      .input('slotid', sql.VarChar, req.body.slotid)
-      .input('mealtypeid', sql.VarChar, req.body.mealtypeid)
-      .input('deliverydate', sql.Date, req.body.deliverydate)
-      .input('deliveryaddress', sql.NVarChar, req.body.deliveryaddress)
-      .input('deliverycity', sql.NVarChar, req.body.deliverycity)
-      .input('deliverystate', sql.NVarChar, req.body.deliverystate)
-      .input('deliverypincode', sql.VarChar, req.body.deliverypincode)
-      .input('latitude', sql.Decimal(10, 2), req.body.latitude)
-      .input('longitude', sql.Decimal(10, 2), req.body.longitude)
-      .input('specialinstructions', sql.NVarChar, req.body.specialinstructions)
+function insertKitchenOrder(request, body, orderId) {
+  return request.input('orderid', sql.VarChar, orderId)
+      .input('userid', sql.VarChar, body.userid)
+      .input('kitchenid', sql.VarChar, body.kitchenid)
+      .input('slotid', sql.VarChar, body.slotid)
+      .input('mealtypeid', sql.VarChar, body.mealtypeid)
+      .input('deliverydate', sql.Date, body.deliverydate)
+      .input('deliveryaddress', sql.NVarChar, body.deliveryaddress)
+      .input('deliverycity', sql.NVarChar, body.deliverycity)
+      .input('deliverystate', sql.NVarChar, body.deliverystate)
+      .input('deliverypincode', sql.VarChar, body.deliverypincode)
+      .input('latitude', sql.Decimal(10, 7), body.latitude)
+      .input('longitude', sql.Decimal(10, 7), body.longitude)
+      .input('specialinstructions', sql.NVarChar, body.specialinstructions)
       // Default monetary fields to 0 when not provided
-      .input('itemtotal', sql.Decimal(10, 2), req.body.itemtotal ?? 0)
-      .input('deliverycharge', sql.Decimal(10, 2), req.body.deliverycharge ?? 0)
-      .input('tax', sql.Decimal(10, 2), req.body.tax ?? 0)
-      .input('totalamount', sql.Decimal(10, 2), req.body.totalamount ?? 0)
-      .input('paymentmode', sql.NVarChar, req.body.paymentmode)
-      .input('rcu', sql.VarChar, req.body.rcu)
-      .input('orderdata', sql.NVarChar(sql.MAX), req.body.orderdata || null)
+      .input('itemtotal', sql.Decimal(10, 2), body.itemtotal ?? 0)
+      .input('deliverycharge', sql.Decimal(10, 2), body.deliverycharge ?? 0)
+      .input('tax', sql.Decimal(10, 2), body.tax ?? 0)
+      .input('totalamount', sql.Decimal(10, 2), body.totalamount ?? 0)
+      .input('paymentmode', sql.NVarChar, body.paymentmode)
+      .input('rcu', sql.VarChar, body.rcu)
+      .input('orderdata', sql.NVarChar(sql.MAX), body.orderdata || null)
       .query(`
         INSERT INTO tbl_dk_orders
           (orderid, userid, kitchenid, mappedpartnerid, slotid, mealtypeid, deliverydate, deliveryaddress, deliverycity, deliverystate, deliverypincode, latitude, longitude, specialinstructions, itemtotal, deliverycharge, tax, totalamount, paymentmode, paymentstatus, orderstatus, orderplaced, orderplacedby, orderplacedtime, rcu, rcm, orderdata)
         OUTPUT INSERTED.*
         VALUES
-          (NEWID(), @userid, @kitchenid, NULL, @slotid, @mealtypeid, @deliverydate, @deliveryaddress, @deliverycity, @deliverystate, @deliverypincode, @latitude, @longitude, @specialinstructions, @itemtotal, @deliverycharge, @tax, @totalamount, @paymentmode, 'Pending', 'Placed', 1, @rcu, ${SERVER_NOW_SQL}, @rcu, ${SERVER_NOW_SQL}, @orderdata);
+          (@orderid, @userid, @kitchenid, NULL, @slotid, @mealtypeid, @deliverydate, @deliveryaddress, @deliverycity, @deliverystate, @deliverypincode, @latitude, @longitude, @specialinstructions, @itemtotal, @deliverycharge, @tax, @totalamount, @paymentmode, 'Pending', 'Placed', 1, @rcu, ${SERVER_NOW_SQL}, @rcu, ${SERVER_NOW_SQL}, @orderdata);
       `);
+}
+
+// A checkout ID is a UUID. Older clients prefix it with DK-.
+router.post('/checkout', async (req, res, next) => {
+  const body = req.body;
+  const orderId = String(body.orderid || '').replace(/^DK-/i, '');
+  const userId = String(req.auth?.userId || '');
+  if (!userId || userId !== String(body.userid)) {
+    return res.status(403).json({ message: 'Sign in to place your order.' });
+  }
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(orderId) ||
+      !body.kitchenid || !body.slotid || !body.mealtypeid || !body.deliverydate ||
+      !body.deliveryaddress || !Array.isArray(body.items) || !body.items.length ||
+      body.items.some(item => !item?.itemid || !Number.isSafeInteger(item.quantity) || item.quantity < 1)) {
+    return res.status(400).json({ message: 'Check the delivery details and items.' });
+  }
+
+  const transaction = new sql.Transaction(pool);
+  try {
+    await poolConnect;
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    const existing = await new sql.Request(transaction)
+      .input('orderid', sql.VarChar, orderId)
+      .query('SELECT * FROM tbl_dk_orders WITH (UPDLOCK, HOLDLOCK) WHERE orderid = @orderid');
+    const saved = existing.recordset[0];
+    if (saved) {
+      await transaction.rollback();
+      if (String(saved.userid) !== userId || saved.orderstatus === 'Cancelled' ||
+          saved.orderdata !== body.orderdata || saved.deliveryaddress !== body.deliveryaddress ||
+          Number(saved.totalamount) !== Number(body.totalamount)) {
+        return res.status(409).json({ message: 'Checkout changed. Check My Orders before starting again.' });
+      }
+      return res.json({ Response: { order: saved } });
+    }
+
+    const validation = await validateKitchenDate(new sql.Request(transaction), body);
+    if (validation.recordset[0]?.validationstatus !== 'OK') {
+      await transaction.rollback();
+      return res.status(409).json({ message: 'Choose an available delivery date for this kitchen.' });
+    }
+    const lines = [];
+    let subtotal = 0;
+    for (const item of body.items) {
+      const menu = await new sql.Request(transaction)
+        .input('item', sql.VarChar, item.itemid)
+        .input('kitchen', sql.VarChar, body.kitchenid)
+        .input('meal', sql.VarChar, body.mealtypeid)
+        .input('slot', sql.VarChar, body.slotid)
+        .query(`
+          SELECT i.itemname, i.price, i.isveg
+          FROM tbl_dk_menuitems i
+          JOIN tbl_dk_kitchens k ON k.kitchenid = i.kitchenid
+          JOIN tbl_dk_menucategories c ON c.categoryid = i.categoryid
+          JOIN tbl_dk_timeslots t ON t.kitchenid = k.kitchenid AND t.mealtypeid = c.mealtypeid
+          WHERE i.itemid = @item AND i.kitchenid = @kitchen AND c.mealtypeid = @meal
+            AND c.isactive = 1 AND t.slotid = @slot AND t.isactive = 1 AND k.isactive = 1 AND i.isavailable = 1;
+        `);
+      const product = menu.recordset[0];
+      if (!product || product.price == null) {
+        await transaction.rollback();
+        return res.status(409).json({ message: 'Meal or delivery slot unavailable. Refresh the menu.' });
+      }
+      subtotal += Math.round(Number(product.price) * 100) * item.quantity;
+      lines.push({ ...item, ...product });
+    }
+    const fee = Number(process.env.DEAR_KITCHEN_DELIVERY_CHARGE || 20);
+    const tax = Math.round(subtotal * Number(process.env.DEAR_KITCHEN_TAX_PERCENTAGE || 0) / 100);
+    const total = subtotal + tax + Math.round(fee * 100);
+    if (total !== Math.round(Number(body.totalamount) * 100)) {
+      await transaction.rollback();
+      return res.status(409).json({ message: 'The amount changed. Refresh your cart before paying.' });
+    }
+    const result = await insertKitchenOrder(new sql.Request(transaction), {
+      ...body, tax: tax / 100, itemtotal: subtotal / 100, deliverycharge: fee, totalamount: total / 100, paymentmode: 'Razorpay',
+    }, orderId);
+    for (const line of lines) {
+      await new sql.Request(transaction)
+        .input('orderid', sql.VarChar, orderId)
+        .input('itemid', sql.VarChar, line.itemid)
+        .input('name', sql.NVarChar, line.itemname)
+        .input('price', sql.Decimal(10, 2), line.price)
+        .input('quantity', sql.Int, line.quantity)
+        .input('veg', sql.Int, line.isveg)
+        .input('rcu', sql.VarChar, body.rcu)
+        .query(`
+          INSERT INTO tbl_dk_orderitems
+            (orderitemid, orderid, itemid, itemname, price, quantity, isveg, rcu, rcm)
+          VALUES (NEWID(), @orderid, @itemid, @name, @price, @quantity, @veg, @rcu, ${SERVER_NOW_SQL});
+        `);
+    }
+    await transaction.commit();
+    res.status(201).json({ Response: { order: result.recordset[0] } });
+  } catch (error) {
+    await transaction.rollback().catch(() => {});
+    next(error);
+  }
+});
+
+router.post('/', async (req, res, next) => {
+  try {
+    await poolConnect;
+
+    const validation = await validateKitchenDate(pool.request(), req.body);
+    const rule = validation.recordset[0];
+    if (!rule) return res.status(400).json({ message: 'Kitchen not found.' });
+    if (rule.validationstatus !== 'OK') {
+      return res.status(400).json({
+        message:
+          rule.validationstatus === 'PAST_DATE'
+            ? 'Past delivery dates are not allowed.'
+            : rule.validationstatus === 'BEYOND_LIMIT'
+              ? 'Pre-orders are allowed only up to 2 days.'
+              : 'This kitchen does not accept pre-orders.',
+      });
+    }
+    const result = await insertKitchenOrder(pool.request(), req.body, require('crypto').randomUUID());
     res.status(201).json(result.recordset);
   } catch (err) { next(err); }
 });

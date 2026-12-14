@@ -353,7 +353,11 @@ router.get('/dailymilk-active-check/:userid', async (req, res, next) => {
     const result = await pool.request()
       .input('userid', sql.VarChar, req.params.userid)
       .query(`
-        select count(transid) as status from tbl_dailymilkbooking where bookingenddate  >= convert(date,getdate()) and bookingstartdate <= convert(date,GETdate()) and rcu  = @userid
+        SELECT TOP 1 1 AS status, u.mappedpartnerid
+        FROM tbl_dailymilkbooking b JOIN tbl_user u ON b.userid = u.transid
+        WHERE b.userid = @userid AND b.status = 1 AND b.mappedpartnerid = u.mappedpartnerid
+          AND CONVERT(date, DATEADD(MINUTE, 330, GETUTCDATE()))
+            BETWEEN CONVERT(date, b.bookingstartdate) AND CONVERT(date, b.bookingenddate)
       `);
 
     res.json({ Response: result.recordset });

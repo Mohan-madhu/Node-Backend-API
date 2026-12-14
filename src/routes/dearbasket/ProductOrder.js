@@ -1155,24 +1155,51 @@ router.post('/', async (req, res, next) => {
     if (!customer) return res.status(404).json({ message: 'Authenticated customer account not found.' });
 
     const serverItemTotal = calculateServerItemTotal(orderdata);
-    const serverDeliveryCharge = SERVER_DELIVERY_CHARGE;
+    const withMilk = Number(isdailymilkuser) === 1;
+    if (withMilk) {
+      const eligibility = await pool.request()
+        .input('userid', sql.VarChar, requestedUserId)
+        .input('partner', sql.VarChar, mappedpartnerid || null)
+        .query(`
+          SELECT TOP 1 b.transid FROM tbl_dailymilkbooking b
+          JOIN tbl_user u ON u.transid = b.userid
+          WHERE b.userid = @userid AND b.status = 1
+            AND u.mappedpartnerid = @partner AND b.mappedpartnerid = @partner
+            AND CONVERT(date, DATEADD(MINUTE, 330, GETUTCDATE()))
+                BETWEEN CONVERT(date, b.bookingstartdate) AND CONVERT(date, b.bookingenddate);
+        `);
+      if (!eligibility.recordset.length) {
+        return res.status(409).json({ message: 'Daily Milk delivery unavailable. Refresh your cart or select separate delivery.' });
+      }
+    }
+    const serverDeliveryCharge = withMilk ? 0 : SERVER_DELIVERY_CHARGE;
+    const destination = { deliveryaddress, deliverycity, deliverystate, deliverypincode, latitude, longitude };
+    const fields = Object.keys(destination);
+    if (fields.every(field => destination[field] === undefined)) {
+      for (const field of fields) destination[field] = customer[field];
+    }
+    const invalidCoordinate = (value, limit) => !Number.isFinite(Number(value)) || Math.abs(Number(value)) > limit;
+    if (fields.some(field => !String(destination[field] ?? '').trim()) ||
+        invalidCoordinate(destination.latitude, 90) || invalidCoordinate(destination.longitude, 180)) {
+      return res.status(400).json({ message: 'Please provide a complete delivery address and location.' });
+    }
     const serverTax = serverItemTotal * (SERVER_TAX_PERCENTAGE / 100);
 
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('userid', sql.VarChar(sql.MAX), requestedUserId)
       .input('name', sql.VarChar(sql.MAX), customer.name)
-      .input('isdailymilkuser', sql.Int, isdailymilkuser || 0)
-      .input('mappedpartnerid', sql.VarChar(sql.MAX), mappedpartnerid || null)
+      .input('isdailymilkuser', sql.Int, withMilk ? 1 : 0)
+      .input('mappedpartnerid', sql.VarChar(sql.MAX), withMilk ? mappedpartnerid : null)
       .input('itemtotal', sql.Float, serverItemTotal)
       .input('deliverycharge', sql.Float, serverDeliveryCharge)
       .input('tax', sql.Float, serverTax)
-      .input('deliveryaddress', sql.VarChar(sql.MAX), customer.deliveryaddress || null)
-      .input('deliverycity', sql.VarChar(sql.MAX), customer.deliverycity || null)
-      .input('deliverystate', sql.VarChar(sql.MAX), customer.deliverystate || null)
-      .input('deliverypincode', sql.VarChar(sql.MAX), customer.deliverypincode || null)
-      .input('latitude', sql.VarChar(sql.MAX), customer.latitude || null)
-      .input('longitude', sql.VarChar(sql.MAX), customer.longitude || null)
+      .input('deliveryaddress', sql.VarChar(sql.MAX), String(destination.deliveryaddress).trim())
+      .input('deliverycity', sql.VarChar(sql.MAX), String(destination.deliverycity).trim())
+      .input('deliverystate', sql.VarChar(sql.MAX), String(destination.deliverystate).trim())
+      .input('deliverypincode', sql.VarChar(sql.MAX), String(destination.deliverypincode).trim())
+      .input('latitude', sql.VarChar(sql.MAX), String(destination.latitude).trim())
+      .input('longitude', sql.VarChar(sql.MAX), String(destination.longitude).trim())
       .input('orderstatus', sql.VarChar(sql.MAX), 'Order Placed')
       .input('orderplaced', sql.Int, orderplaced || 1)
       .input('orderplacedby', sql.VarChar(sql.MAX), orderplacedby || null)
