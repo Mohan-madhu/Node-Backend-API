@@ -154,6 +154,7 @@ ORDER BY
 
 router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'no-store');
     await poolConnect;
 
     const result = await pool.request()
@@ -174,6 +175,8 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             b.bookingenddate,
             b.status AS booking_status,
             b.payment_status,
+            CAST(ISNULL(b.paidamount, 0) AS decimal(18,2)) AS paidamount,
+            b.totalamount,
             s.date,
             s.cancelled,
             s.received,
@@ -199,6 +202,9 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             MAX(bookingenddate) AS bookingenddate,
             MAX(booking_status) AS booking_status,
             MAX(payment_status) AS payment_status,
+            MAX(paidamount) AS paidamount,
+            MAX(totalamount) AS totalamount,
+            SUM(CASE WHEN cancelled IS NOT NULL THEN payable_quantity ELSE 0 END) AS cancelled_quantity,
             SUM(CASE WHEN cancelled IS NULL THEN payable_quantity ELSE 0 END) AS total_qty,
             SUM(CASE WHEN cancelled IS NULL THEN extra ELSE 0 END) AS total_extra,
             SUM(CASE WHEN cancelled IS NULL THEN payable_quantity * price ELSE 0 END) AS baseamount,
@@ -209,14 +215,17 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             SUM(CASE WHEN cancelled IS NULL AND received_flag = 1 THEN extra * price ELSE 0 END) AS received_extraamount
           FROM payment_rows
           GROUP BY dailymilkstatusid
+        ), amounts AS (
+          SELECT *,
+            baseamount + extraamount AS fullamount,
+            CAST(received_baseamount + received_extraamount AS decimal(18,2)) AS received_fullamount
+          FROM totals
         )
         SELECT *,
-          baseamount + extraamount AS fullamount,
-          received_baseamount + received_extraamount AS received_fullamount,
-          (baseamount + extraamount) - (received_baseamount + received_extraamount) AS balanceamount,
+          CASE WHEN received_fullamount > paidamount THEN received_fullamount - paidamount ELSE 0 END AS balanceamount,
           'Match Found' AS match_status,
-          CASE WHEN (baseamount + extraamount) <= (received_baseamount + received_extraamount) THEN 1 ELSE 0 END AS payment_status1
-        FROM totals;
+          CASE WHEN received_fullamount > 0 AND paidamount >= received_fullamount THEN 1 ELSE 0 END AS payment_status1
+        FROM amounts;
       `);
     res.json({ Response: result.recordset });
   } catch (err) {
