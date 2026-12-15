@@ -60,6 +60,15 @@ stub('../src/config/db_dearbasket', {
     return {
       input(key, type, value) { args[key] = value; return this; },
       async query(sql) {
+        if (sql.includes('fn_dailymilkaccountsdashboard')) {
+          assert.match(sql, /b.transid = a.dailymilkstatusid AND b.userid = a.userid/);
+          return { recordset: [
+            { received_fullamount: 50, booking_paidamount: 50, payment_status: 0 },
+            { received_fullamount: 160, booking_paidamount: 120, payment_status: 1 },
+            { received_fullamount: 50, booking_paidamount: null, payment_status: 1 },
+            { received_fullamount: 0, booking_paidamount: 0, payment_status: 1 },
+          ] };
+        }
         if (sql.includes('AS received_fullamount') && sql.includes('OUTER APPLY')) {
           assert.match(sql, /s.cancelled IS NULL/);
           assert.match(sql, /TRY_CONVERT\(int, s.received\) = 1/);
@@ -182,6 +191,15 @@ test('new starts follow IST cutoff, keep assigned shift and allow continuous ren
   assert.equal(renewal.status, 201);
   assert.equal(renewal.body.booking.deliverytype, 'Morning');
 });
+test('admin accounts reconcile delivered value against the exact booking', async () => {
+  const result = await call('/DailyMilkStatus/DailyMilkAccountsDashboard', 'ADMIN', 'admin');
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.Response.map(row =>
+    [row.paidamount, row.balanceamount, row.payment_status]), [
+    [50, 0, 1], [120, 40, 0], [null, null, null], [0, 0, null],
+  ]);
+});
+
 test('partners see only their own rows, admins retain the full dashboard', async () => {
   const partner = await call(dashboard + '&partnerid=p2', 'PARTNER', 'p1');
   assert.equal(partner.status, 200);
