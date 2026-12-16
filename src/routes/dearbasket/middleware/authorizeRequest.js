@@ -270,7 +270,9 @@ const authorizeRequest = (req, res, next) => {
   }
 
   if (path.startsWith("/DearKitchen/Orders") && isMutation(method)) {
-    return roleAllowed(req, ADMIN_OR_KITCHEN) || roleAllowed(req, ADMIN_OR_DELIVERY)
+    const customerCancellation = method === "PUT" && path === "/DearKitchen/Orders" &&
+      normalizeRole(req.auth?.role) === "USER" && req.body?.orderstatus === "Cancelled";
+    return customerCancellation || roleAllowed(req, ADMIN_OR_KITCHEN) || roleAllowed(req, ADMIN_OR_DELIVERY)
       ? next()
       : res.status(403).json({ message: "Kitchen or delivery authorization required." });
   }

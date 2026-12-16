@@ -144,7 +144,7 @@ router.put('/admin/accounts', async (req, res, next) => {
     if (!name) return res.status(400).json({ Message: 'Name is required.' });
     if (mobile.length !== 10) return res.status(400).json({ Message: 'Mobile must contain 10 digits.' });
     if (!username) return res.status(400).json({ Message: 'Username is required.' });
-    if (!['ADMIN', 'PARTNER', 'USER'].includes(usertype)) return res.status(400).json({ Message: 'Invalid account role.' });
+    if (!['ADMIN', 'PARTNER', 'KITCHENPARTNER', 'USER'].includes(usertype)) return res.status(400).json({ Message: 'Invalid account role.' });
     if (String(transid) === String(req.auth?.userId) && status !== 1) {
       return res.status(400).json({ Message: 'You cannot disable your own admin account.' });
     }

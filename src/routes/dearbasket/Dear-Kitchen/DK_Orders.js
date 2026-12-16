@@ -2,6 +2,56 @@ const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../../config/db_dearbasket');
 
+const { role, delivery, ownsKitchen, canRead } = require('./orderAccess');
+router.use(async (req, res, next) => {
+  try {
+    if (role(req) === 'ADMIN') return next();
+    const user = req.auth?.userId;
+    if (req.method === 'GET') {
+      if (req.path !== '/') return next();
+      const q = req.query;
+      const scopes = ['userid','kitchenid','mappedpartnerid'].filter(key => q[key]);
+      if (scopes.length !== 1) return res.status(403).json({ message: 'Choose your authorized order list.' });
+      if (role(req) === 'USER' && q.userid === user && !q.payout) return next();
+      if (role(req) === 'KITCHENPARTNER' && q.kitchenid && !q.payout &&
+          await ownsKitchen(pool, sql, q.kitchenid, user)) return next();
+      if (delivery(req) && q.mappedpartnerid === user) return next();
+      return res.status(403).json({ message: 'Order list access denied.' });
+    }
+    if (req.method === 'POST' && req.path === '/checkout' && role(req) === 'USER') return next();
+    if (req.method !== 'PUT' || req.path !== '/') return res.status(403).json({ message: 'Admin authorization required.' });
+    const status = req.body.orderstatus;
+    const allowed = { USER: ['Cancelled'], KITCHENPARTNER: ['Accepted','Preparing','Ready'],
+      PARTNER: ['Assigned','Picked','Delivered'], DELIVERYPARTNER: ['Assigned','Picked','Delivered'] };
+    if (!allowed[role(req)]?.includes(status)) return res.status(403).json({ message: 'Order status access denied.' });
+    const result = await pool.request().input('accessOrder', sql.VarChar, req.body.orderid)
+      .query('SELECT * FROM tbl_dk_orders WHERE orderid = @accessOrder');
+    const row = result.recordset[0];
+    if (!await canRead(pool, sql, req, row)) return res.status(403).json({ message: 'Order access denied.' });
+    if (role(req) === 'USER' && (String(row.paymentstatus).trim().toLowerCase() === 'paid' ||
+        !['Placed','Cancelled'].includes(row.orderstatus))) {
+      return res.status(409).json({ message: 'This order can no longer be cancelled here.' });
+    }
+    // Existing delivery clients send their assignment explicitly.
+    if (req.body.mappedpartnerid != null) {
+      if (!delivery(req) || String(req.body.mappedpartnerid) !== user) {
+        return res.status(403).json({ message: 'Delivery assignment access denied.' });
+      }
+      delete req.body.mappedpartnerid;
+    }
+    const fields = ['orderid','orderstatus','rejectionreason','cancelIfUnpaid','statusactorrole','statusactorid','statusactorname','luu'];
+    if (Object.keys(req.body).some(key => !fields.includes(key))) {
+      return res.status(403).json({ message: 'Only order status may be updated.' });
+    }
+    req.body.statusactorrole = role(req) === 'PARTNER' ? 'DELIVERYPARTNER' : role(req);
+    req.body.statusactorid = user;
+    req.body.statusactorname = req.auth.name || user;
+    req.body.luu = user;
+    if (role(req) === 'USER') req.body.cancelIfUnpaid = true;
+    next();
+  } catch (error) { next(error); }
+});
+
 const SERVER_NOW_SQL = "GETDATE()";
 
 const STATUS_TRACKING = {
@@ -55,7 +105,7 @@ const STATUS_TRACKING = {
 const ROLE_STATUS_ACCESS = {
   KITCHENPARTNER: ['Accepted', 'Preparing', 'Ready'],
   DELIVERYPARTNER: ['Assigned', 'Picked', 'Delivered'],
-  USER: ['Placed'],
+  USER: ['Placed', 'Cancelled'],
   ADMIN: ['Placed', 'Accepted', 'Preparing', 'Ready', 'Assigned', 'Picked', 'Delivered', 'Cancelled', 'Rejected'],
 };
 
@@ -247,7 +297,22 @@ if (req.query.kitchenid) {
     .input('orderbucket', sql.VarChar, req.query.orderbucket || 'ALL')
     .query('EXEC sp_dk_GetOrdersByKitchen @kitchenid, @orderstatus, @orderbucket;');
 
-  return res.json({ Response: result.recordset });
+  // Older versions of the kitchen list procedure omit payment fields.
+  const rows = result.recordset;
+  if (rows.some(row => row.paymentmode == null || row.paymentstatus == null)) {
+    const payments = await pool.request()
+      .input('kitchenid', sql.VarChar, req.query.kitchenid)
+      .query('SELECT orderid, paymentmode, paymentstatus FROM tbl_dk_orders WHERE kitchenid = @kitchenid');
+    const byId = new Map(payments.recordset.map(row => [String(row.orderid).toLowerCase(), row]));
+    for (const row of rows) {
+      const payment = byId.get(String(row.orderid).toLowerCase());
+      if (payment) {
+        row.paymentmode = payment.paymentmode;
+        row.paymentstatus = payment.paymentstatus;
+      }
+    }
+  }
+  return res.json({ Response: rows });
 }
 
     if (req.query.mappedpartnerid) {
@@ -271,12 +336,17 @@ router.get('/:id', async (req, res, next) => {
       .query('EXEC sp_dk_GetOrderDetail @orderid;');
     // sp_dk_GetOrderDetail returns two result sets: header (0) and items (1)
     const header = (result.recordsets && result.recordsets[0] && result.recordsets[0][0]) || (result.recordset && result.recordset[0]) || null;
+    if (!await canRead(pool, sql, req, header)) {
+      return res.status(403).json({ message: 'Order access denied.' });
+    }
     const items = (result.recordsets && result.recordsets[1]) || [];
     res.json({ Response: { order: header, items } });
   } catch (err) { next(err); }
 });
 
 // CREATE order
+const { slotOpen } = require('./kitchenSlot');
+
 function validateKitchenDate(request, body) {
   return request
     .input('kitchenid', sql.VarChar, body.kitchenid)
@@ -285,7 +355,7 @@ function validateKitchenDate(request, body) {
       DECLARE @Today DATE = CONVERT(DATE, SWITCHOFFSET(SYSDATETIMEOFFSET(), '+05:30'));
 
       SELECT
-        allowprebooking,
+        allowprebooking, DATEDIFF(day, @Today, @deliverydate) AS dayOffset,
         CASE
           WHEN @deliverydate < @Today THEN 'PAST_DATE'
           WHEN @deliverydate > DATEADD(DAY, 2, @Today) THEN 'BEYOND_LIMIT'
@@ -375,7 +445,7 @@ router.post('/checkout', async (req, res, next) => {
         .input('meal', sql.VarChar, body.mealtypeid)
         .input('slot', sql.VarChar, body.slotid)
         .query(`
-          SELECT i.itemname, i.price, i.isveg
+          SELECT i.itemname, i.price, i.isveg, t.slottime
           FROM tbl_dk_menuitems i
           JOIN tbl_dk_kitchens k ON k.kitchenid = i.kitchenid
           JOIN tbl_dk_menucategories c ON c.categoryid = i.categoryid
@@ -384,7 +454,7 @@ router.post('/checkout', async (req, res, next) => {
             AND c.isactive = 1 AND t.slotid = @slot AND t.isactive = 1 AND k.isactive = 1 AND i.isavailable = 1;
         `);
       const product = menu.recordset[0];
-      if (!product || product.price == null) {
+      if (!product || product.price == null || !slotOpen(product.slottime, validation.recordset[0].dayOffset)) {
         await transaction.rollback();
         return res.status(409).json({ message: 'Meal or delivery slot unavailable. Refresh the menu.' });
       }
@@ -468,7 +538,7 @@ router.put('/', async (req, res, next) => {
       return res.status(403).json({ message: accessError });
     }
 
-    const fields = ['userid', 'kitchenid', 'mappedpartnerid', 'slotid', 'mealtypeid', 'deliverydate', 'deliveryaddress', 'deliverycity', 'deliverystate', 'deliverypincode', 'latitude', 'longitude', 'specialinstructions', 'itemtotal', 'deliverycharge', 'tax', 'totalamount', 'paymentmode', 'paymentstatus', 'orderstatus', 'rejectionreason', 'partnerpayoutapplicationid', 'partnerpayoutapplicationstatus', 'partnerpayoutpaid', 'orderdata', 'luu'];
+    const fields = ['userid', 'kitchenid', 'mappedpartnerid', 'slotid', 'mealtypeid', 'deliverydate', 'deliveryaddress', 'deliverycity', 'deliverystate', 'deliverypincode', 'latitude', 'longitude', 'specialinstructions', 'itemtotal', 'deliverycharge', 'tax', 'totalamount', 'orderstatus', 'rejectionreason', 'partnerpayoutapplicationid', 'partnerpayoutapplicationstatus', 'partnerpayoutpaid', 'orderdata', 'luu'];
     const updates = [];
     const request = pool.request();
     request.input('orderid', sql.VarChar, id);
@@ -503,6 +573,22 @@ router.put('/', async (req, res, next) => {
 
     if (updates.length === 0) return res.status(400).json({ message: 'No fields provided to update' });
     const setClause = updates.join(', ') + `, lum = ${SERVER_NOW_SQL}`;
+    const fulfillment = ['accepted', 'preparing', 'ready', 'assigned', 'picked', 'delivered']
+      .includes(String(nextStatus || '').trim().toLowerCase());
+    // Never advance an unpaid online order, even from an outdated partner screen.
+    const paymentGuard = fulfillment
+      ? " AND (UPPER(LTRIM(RTRIM(paymentmode))) IN ('COD','CASH ON DELIVERY') OR UPPER(LTRIM(RTRIM(paymentstatus))) = 'PAID') AND orderstatus NOT IN ('Cancelled','Rejected')"
+      : req.body.cancelIfUnpaid === true ? " AND ISNULL(paymentstatus, '') <> 'Paid'" : '';
+    request.input('accessUser', sql.VarChar, req.auth.userId);
+    const accessGuard = role(req) === 'ADMIN' ? '' : role(req) === 'USER'
+      ? " AND userid = @accessUser AND orderstatus IN ('Placed','Cancelled')"
+      : role(req) === 'KITCHENPARTNER'
+        ? " AND EXISTS (SELECT 1 FROM tbl_dk_kitchens k WHERE k.kitchenid = tbl_dk_orders.kitchenid AND k.partneruserid = @accessUser)"
+        : '';
+    const previous = { Accepted: 'Placed', Preparing: 'Accepted', Ready: 'Preparing' };
+    const transitionGuard = role(req) === 'KITCHENPARTNER' && previous[nextStatus]
+      ? " AND orderstatus = @previousStatus" : '';
+    if (transitionGuard) request.input('previousStatus', sql.VarChar, previous[nextStatus]);
     const whereClause = statusGuard
       ? `orderid = @orderid AND ${statusGuard.clause}`
       : 'orderid = @orderid';
@@ -510,10 +596,11 @@ router.put('/', async (req, res, next) => {
     const result = await request.query(`
       UPDATE tbl_dk_orders
       SET ${setClause}
-      WHERE ${whereClause};
+      WHERE ${whereClause}${paymentGuard}${accessGuard}${transitionGuard};
       SELECT @@ROWCOUNT AS affected;
     `);
     if (result.recordset[0].affected === 0) {
+      if (fulfillment && !statusGuard) return res.status(409).json({ message: 'Check payment and refresh the order before proceeding.' });
       return res.status(statusGuard ? 409 : 404).json({ message: statusGuard?.conflictMessage || 'Not found' });
     }
     res.json({ message: 'Updated successfully' });

@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
+router.use(require('./groceryOrderLineAccess')(pool, sql));
+
 // GET all Order Details
 router.get('/', async (req, res, next) => {
   try {
@@ -136,17 +138,18 @@ router.post('/', async (req, res, next) => {
     const variantResult = await pool.request()
       .input('variantid_lookup', sql.UniqueIdentifier, variantid)
       .query(`
-        SELECT TOP 1 sellingprice, baseprice, discountpercentage
+        SELECT TOP 1 productid, sellingprice, baseprice, discountpercentage
         FROM dbo.tbl_productvariants
         WHERE variantid = @variantid_lookup AND isactive = 1;
       `);
     const serverVariant = variantResult.recordset?.[0];
-    if (!serverVariant) {
+    if (!serverVariant || String(serverVariant.productid).toLowerCase() !== String(productid).toLowerCase()) {
       return res.status(400).json({ message: 'The selected product variant is unavailable.' });
     }
     const serverPrice = Number(serverVariant.sellingprice);
     const serverBasePrice = Number(serverVariant.baseprice);
-    const serverDiscount = Number(serverVariant.discountpercentage);
+    const serverDiscount = serverBasePrice > 0 ? Math.max(0,
+      Math.round((serverBasePrice - serverPrice) * 10000 / serverBasePrice) / 100) : 0;
     if (!Number.isFinite(serverPrice) || serverPrice < 0) {
       return res.status(400).json({ message: 'The selected product variant has an invalid price.' });
     }
@@ -180,6 +183,15 @@ router.post('/', async (req, res, next) => {
       .query(`
         SET XACT_ABORT ON;
         BEGIN TRANSACTION;
+        IF NOT EXISTS (SELECT 1 FROM tbl_product_orders WITH (UPDLOCK, HOLDLOCK)
+          WHERE productorderid = @productorderid AND ISNULL(paymentstatus,'') <> 'Paid'
+          AND ISNULL(ordercancelled,0) = 0 AND razorpay_order_id IS NULL
+          AND (LOWER(orderstatus) = 'pending' OR LOWER(orderstatus) LIKE 'order placed%'))
+        BEGIN
+          COMMIT TRANSACTION;
+          SELECT 1 AS blocked;
+          RETURN;
+        END;
         -- A retried cart may predate persistent line IDs. Match its variant too.
         IF EXISTS (
           SELECT 1 FROM dbo.tbl_product_order_details WITH (UPDLOCK, HOLDLOCK)
@@ -209,6 +221,7 @@ router.post('/', async (req, res, next) => {
       `);
 
     const detail = result.recordset[0];
+    if (detail?.blocked) return res.status(409).json({ message: 'This order is no longer editable.' });
     if (detail?.wasExisting) {
       if (detail.productorderid !== productorderid ||
           String(detail.variantid).toLowerCase() !== String(variantid).toLowerCase() ||
