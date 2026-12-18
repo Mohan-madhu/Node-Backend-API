@@ -65,7 +65,7 @@ router.post('/', async (req, res, next) => {
 router.get('/', async (req, res, next) => {
   try {
     await poolConnect;
-    const adminid = clean(req.query.adminid);
+    const adminid = clean(req.auth?.userId);
     if (!(await isAdmin(adminid))) return res.status(403).json({ Message: 'Admin access is required.' });
 
     const result = await pool.request().query(`
@@ -86,7 +86,7 @@ router.put('/status', async (req, res, next) => {
     await poolConnect;
     const applicationid = clean(req.body.applicationid);
     const status = clean(req.body.applicationstatus).toUpperCase();
-    const reviewedby = clean(req.body.reviewedby);
+    const reviewedby = clean(req.auth?.userId);
     const reason = clean(req.body.rejectionreason) || null;
     if (!(await isAdmin(reviewedby))) return res.status(403).json({ Message: 'Admin access is required.' });
     if (!applicationid || !['APPROVED', 'REJECTED'].includes(status)) return res.status(400).json({ Message: 'Invalid application status.' });

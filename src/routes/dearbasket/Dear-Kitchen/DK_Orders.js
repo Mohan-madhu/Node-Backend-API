@@ -55,8 +55,20 @@ const STATUS_TRACKING = {
 const ROLE_STATUS_ACCESS = {
   KITCHENPARTNER: ['Accepted', 'Preparing', 'Ready'],
   DELIVERYPARTNER: ['Assigned', 'Picked', 'Delivered'],
-  USER: ['Placed'],
+  USER: ['Cancelled'],
   ADMIN: ['Placed', 'Accepted', 'Preparing', 'Ready', 'Assigned', 'Picked', 'Delivered', 'Cancelled', 'Rejected'],
+};
+
+const STATUS_TRANSITIONS = {
+  placed: ['Accepted', 'Cancelled', 'Rejected'],
+  accepted: ['Preparing', 'Cancelled', 'Rejected'],
+  preparing: ['Ready', 'Cancelled', 'Rejected'],
+  ready: ['Assigned', 'Cancelled', 'Rejected'],
+  assigned: ['Picked', 'Cancelled'],
+  picked: ['Delivered'],
+  delivered: [],
+  cancelled: [],
+  rejected: [],
 };
 
 const normalizeRole = (value) => String(value || '').trim().toUpperCase();
@@ -75,6 +87,33 @@ const validateStatusAccess = ({ role, status }) => {
     return `${normalizedRole} cannot update Dear Kitchen order status to ${normalizedStatus}`;
   }
 
+  return null;
+};
+
+const isAdmin = (body) => normalizeRole(body.statusactorrole) === 'ADMIN';
+
+const validateStatusTransition = (from, to) => {
+  const current = String(from || '').trim().toLowerCase();
+  const target = String(to || '').trim();
+  if (!current || !target) return 'Current and next order statuses are required';
+  if (current === target.toLowerCase()) return null;
+  if (!(STATUS_TRANSITIONS[current] || []).includes(target)) {
+    return `Invalid Dear Kitchen order status transition from ${from} to ${to}`;
+  }
+  return null;
+};
+
+const isNonNegativeMoney = (value) => Number.isFinite(Number(value)) && Number(value) >= 0;
+
+const validateOrderTotals = ({ itemtotal, deliverycharge, tax, totalamount }) => {
+  const values = { itemtotal, deliverycharge, tax, totalamount };
+  if (Object.values(values).some((value) => !isNonNegativeMoney(value))) {
+    return 'Order monetary values must be non-negative numbers.';
+  }
+  const expected = Number(itemtotal) + Number(deliverycharge) + Number(tax);
+  if (Math.abs(expected - Number(totalamount)) > 0.01) {
+    return 'Order total must equal items plus delivery charge plus tax.';
+  }
   return null;
 };
 
@@ -301,7 +340,7 @@ router.post('/', async (req, res, next) => {
 
 const rule = validation.recordset[0];
 if (!rule) return res.status(400).json({ message: 'Kitchen not found.' });
-if (rule.validationstatus !== 'OK') {
+    if (rule.validationstatus !== 'OK') {
   return res.status(400).json({
     message:
       rule.validationstatus === 'PAST_DATE'
@@ -349,6 +388,9 @@ router.put('/', async (req, res, next) => {
   try {
     const id = req.body.orderid;
     const nextStatus = req.body.orderstatus;
+    const role = normalizeRole(req.body.statusactorrole);
+    if (!id) return res.status(400).json({ message: 'Order id is required.' });
+    if (!role) return res.status(403).json({ message: 'A Dear Kitchen order actor role is required.' });
     const actor = req.body.statusactorname || req.body.statusactorid || req.body.luu || req.body.updatedby || req.body.mappedpartnerid || 'System';
     const statusGuard = getStatusUpdateGuard({
       body: req.body,
@@ -358,12 +400,44 @@ router.put('/', async (req, res, next) => {
       return res.status(400).json({ message: 'Delivery partner id is required for this status update.' });
     }
 
+    const totalsError = validateOrderTotals({
+      itemtotal: req.body.itemtotal ?? 0,
+      deliverycharge: req.body.deliverycharge ?? 0,
+      tax: req.body.tax ?? 0,
+      totalamount: req.body.totalamount ?? 0,
+    });
+    if (totalsError) return res.status(400).json({ message: totalsError });
+
     const accessError = validateStatusAccess({
       role: req.body.statusactorrole,
       status: nextStatus,
     });
     if (accessError) {
       return res.status(403).json({ message: accessError });
+    }
+
+    await poolConnect;
+    const currentResult = await pool.request()
+      .input('orderid', sql.VarChar, id)
+      .query('SELECT TOP 1 userid, orderstatus FROM dbo.tbl_dk_orders WHERE orderid = @orderid;');
+    const currentOrder = currentResult.recordset?.[0];
+    if (!currentOrder) return res.status(404).json({ message: 'Not found' });
+
+    if (nextStatus) {
+      const transitionError = validateStatusTransition(currentOrder.orderstatus, nextStatus);
+      if (transitionError) return res.status(409).json({ message: transitionError });
+    }
+
+    if (!isAdmin(req.body) && role === 'USER') {
+      const actorId = String(req.body.statusactorid || req.body.userid || '').trim();
+      if (!actorId || actorId !== String(currentOrder.userid || '').trim()) {
+        return res.status(403).json({ message: 'Customers may update only their own Dear Kitchen orders.' });
+      }
+    }
+
+    const protectedFields = ['userid', 'kitchenid', 'mappedpartnerid', 'itemtotal', 'deliverycharge', 'tax', 'totalamount', 'paymentmode', 'paymentstatus', 'partnerpayoutapplicationid', 'partnerpayoutapplicationstatus', 'partnerpayoutpaid'];
+    if (!isAdmin(req.body) && protectedFields.some((field) => req.body[field] != null)) {
+      return res.status(403).json({ message: 'Only an administrator may edit ownership, payment, totals, or payout fields.' });
     }
 
     const fields = ['userid', 'kitchenid', 'mappedpartnerid', 'slotid', 'mealtypeid', 'deliverydate', 'deliveryaddress', 'deliverycity', 'deliverystate', 'deliverypincode', 'latitude', 'longitude', 'specialinstructions', 'itemtotal', 'deliverycharge', 'tax', 'totalamount', 'paymentmode', 'paymentstatus', 'orderstatus', 'rejectionreason', 'partnerpayoutapplicationid', 'partnerpayoutapplicationstatus', 'partnerpayoutpaid', 'orderdata', 'luu'];
@@ -404,7 +478,6 @@ router.put('/', async (req, res, next) => {
     const whereClause = statusGuard
       ? `orderid = @orderid AND ${statusGuard.clause}`
       : 'orderid = @orderid';
-    await poolConnect;
     const result = await request.query(`
       UPDATE tbl_dk_orders
       SET ${setClause}
@@ -422,6 +495,8 @@ router.put('/', async (req, res, next) => {
 router.delete('/', async (req, res, next) => {
   try {
     const id = req.body.orderid;
+    if (!id) return res.status(400).json({ message: 'Order id is required.' });
+    if (!isAdmin(req.body)) return res.status(403).json({ message: 'Only an administrator may delete Dear Kitchen orders.' });
     await poolConnect;
     const result = await pool.request()
       .input('orderid', sql.VarChar, id)

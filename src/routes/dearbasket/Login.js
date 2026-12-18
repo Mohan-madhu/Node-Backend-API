@@ -4,6 +4,10 @@ const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 const { issueAccessToken } = require('./auth/jwt');
 
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
 // POST /API/DEARBASKET/Login
 router.post('/', async (req, res, next) => {
   try {
@@ -32,7 +36,7 @@ router.post('/', async (req, res, next) => {
 
     // grab result‐set and outputs
     const responseTable = result.recordset || [];
-    const safeResponse = responseTable.map(({ password, passwordhash, password_hash, ...account }) => account);
+    const safeResponse = responseTable.map(stripPasswordFields);
     const sts = result.output.sts;
     const msg = result.output.msg;
 

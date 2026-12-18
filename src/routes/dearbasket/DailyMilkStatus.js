@@ -51,7 +51,9 @@ router.get('/Dates_old/:id', async (req, res, next) => {
           receivedtime,
           cans_returned
         FROM tbl_dailymilkstatus 
-        WHERE dailymilkbookingid = @transid;
+           WHERE dailymilkbookingid = @transid
+             AND [date] > CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time' AS date)
+             AND received IS NULL;
       `);
     res.json({ Response: result.recordset });
   } catch (err) {
@@ -190,7 +192,8 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
     }
 
     const isDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
-    const validDates = datesProvided ? [...new Set(dates.filter(isDate))] : [];
+    const isPositiveFiniteQuantity = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
+    const validDates = datesProvided ? [...new Set(dates)] : [];
 
     let validExtraMilk = [];
     if (extraProvided) {
@@ -200,15 +203,17 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
           typeof item.date === 'string' &&
           /^\d{4}-\d{2}-\d{2}$/.test(item.date) &&
           item.qty !== undefined &&
-          !isNaN(item.qty)
+           isPositiveFiniteQuantity(item.qty)
       );
     }
 
     const validReducedMilk = reducedProvided
-      ? reducedmilk.filter((item) => item && isDate(item.date) && item.qty !== undefined && Number.isFinite(Number(item.qty)))
+      ? reducedmilk.filter((item) => item && isDate(item.date) && item.qty !== undefined && isPositiveFiniteQuantity(item.qty))
       : [];
 
-    if ((datesProvided && validDates.length === 0) || (extraProvided && validExtraMilk.length === 0) || (reducedProvided && validReducedMilk.length === 0)) {
+    if ((datesProvided && (validDates.length !== dates.length || validDates.some((date) => !isDate(date)) || new Set(dates).size !== dates.length)) ||
+        (extraProvided && (validExtraMilk.length !== extramilk.length || new Set(validExtraMilk.map((item) => item.date)).size !== validExtraMilk.length)) ||
+        (reducedProvided && (validReducedMilk.length !== reducedmilk.length || new Set(validReducedMilk.map((item) => item.date)).size !== validReducedMilk.length))) {
       return res.status(400).json({ message: 'One or more supplied date/quantity entries are invalid.' });
     }
 
@@ -271,7 +276,9 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
             UPDATE tbl_dailymilkstatus
             SET extra = @qty, lum = DATEADD(MINUTE, 330, GETUTCDATE())
             WHERE dailymilkbookingid = @transid AND [date] = @date
-              AND cancelled IS NULL AND received IS NULL;
+              AND cancelled IS NULL
+              AND received IS NULL
+              AND [date] > CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time' AS date);
             SELECT @@ROWCOUNT AS affectedRows;
           `);
           extraUpdatedCount += resUpd.recordset?.[0]?.affectedRows || 0;
@@ -293,9 +300,10 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
             FROM tbl_dailymilkstatus s
             WHERE s.dailymilkbookingid = @transid
               AND s.[date] = @date
-              AND s.cancelled IS NULL
-              AND s.received IS NULL
-              AND @qty > 0
+               AND s.cancelled IS NULL
+               AND s.received IS NULL
+               AND s.[date] > CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time' AS date)
+               AND @qty > 0
               AND @qty < s.quantity;
             SELECT @@ROWCOUNT AS affectedRows;
           `);

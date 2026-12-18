@@ -3,6 +3,10 @@ const express = require("express");
 const router = express.Router();
 const { pool, poolConnect, sql } = require("../../config/db_uutru");
 
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
 // Error messages
 const ERROR_MESSAGES = {
   DB_CONNECTION: "Database connection error",
@@ -102,8 +106,8 @@ router.post("/", async (req, res) => {
     }
 
     // Successful response with safe recordset access
-    const userInfo = result.recordset && result.recordset.length > 0 
-      ? result.recordset[0] 
+    const userInfo = result.recordset && result.recordset.length > 0
+      ? stripPasswordFields(result.recordset[0])
       : null;
 
     res.status(201).json({

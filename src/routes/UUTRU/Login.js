@@ -3,6 +3,10 @@ const express = require("express");
 const router = express.Router();
 const { pool, poolConnect, sql } = require("../../config/db_uutru");
 
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
 // Error Messages
 const ERROR_MESSAGES = {
   DB_CONNECTION: "Database connection error",
@@ -50,7 +54,7 @@ router.post("/", async (req, res) => {
           success: true,
           message: result.output.msg,
           data: {
-            user: result.recordset[0],
+            user: stripPasswordFields(result.recordset[0]),
             login_time: new Date().toISOString()
           }
         });

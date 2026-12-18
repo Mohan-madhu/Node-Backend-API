@@ -3,6 +3,10 @@ const express = require('express');
 const router  = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_uutru');
 
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
 // POST /Login
 router.post('/', async (req, res, next) => {
   try {
@@ -29,9 +33,9 @@ router.post('/', async (req, res, next) => {
     const finalResponse = {
       Status:   result.output.sts.toString(),      // keep as string for parity
       Message:  result.output.msg,
-      Response: result.recordset,
+      Response: (result.recordset || []).map(stripPasswordFields),
       ResponseCode: '200',
-      RequestReceived: { username, password }
+      RequestReceived: { username }
     };
 
     res.json(finalResponse);

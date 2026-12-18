@@ -3,6 +3,10 @@ const express = require("express");
 const router = express.Router();
 const { pool, poolConnect, sql } = require("../../config/db_uutru");
 
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
 // Error messages
 const ERROR_MESSAGES = {
   DB_CONNECTION: "Database connection error",
@@ -31,7 +35,6 @@ const FIELD_TYPES = {
   rcm: { type: sql.DateTime },
   lum: { type: sql.DateTime },
   username: { type: sql.NVarChar, maxLength: 50 },
-  password: { type: sql.NVarChar, maxLength: 255 }
 };
 
 // Fields allowed for insert operation
@@ -94,7 +97,7 @@ router.get("/Login-Report", async (req, res) => {
     await poolConnect;
     const result = await pool.request()
       .query(`
-        select b.name,username,password,a.usertype,a.mobile,lastloginat,failedattempts,islocked,isdeleted,a.rcu,a.rcm from tbl_login a inner join tbl_users b on a.userid	=b.transid order by name
+        select b.name,username,a.usertype,a.mobile,lastloginat,failedattempts,islocked,isdeleted,a.rcu,a.rcm from tbl_login a inner join tbl_users b on a.userid	=b.transid order by name
       `);
 
     res.json({ 
@@ -121,14 +124,13 @@ router.get("/", async (req, res) => {
       .query(`
         SELECT 
           u.*, 
-          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username,
-          (SELECT TOP 1 password FROM tbl_login WHERE userid = u.transid) AS password
+          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username
         FROM tbl_users u;
       `);
 
     res.json({ 
       success: true,
-      data: result.recordset,
+      data: result.recordset.map(stripPasswordFields),
       count: result.recordset.length
     });
 
@@ -162,8 +164,7 @@ router.get("/:id", async (req, res) => {
       .query(`
         SELECT 
           u.*, 
-          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username,
-          (SELECT TOP 1 password FROM tbl_login WHERE userid = u.transid) AS password
+          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username
         FROM tbl_users u
         WHERE u.transid = @transid;
       `);
@@ -178,7 +179,7 @@ router.get("/:id", async (req, res) => {
 
     res.json({ 
       success: true,
-      data: result.recordset
+      data: result.recordset.map(stripPasswordFields)
     });
 
   } catch (err) {

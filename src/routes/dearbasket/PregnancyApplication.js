@@ -2,6 +2,25 @@
 const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
+const { normalizeRole } = require('./auth/jwt');
+
+// These columns represent the review/benefit lifecycle, not applicant-editable
+// details.  Keep this policy here as well as in the route registry so this
+// handler cannot be mounted without protecting the workflow state.
+const ADMIN_ONLY_UPDATE_FIELDS = new Set([
+  'userid',
+  'applicationstatus',
+  'milkamountml',
+  'benefitsstartdate',
+  'benefitsenddate',
+  'isbenefitsactive',
+  'rejectionreason',
+  'approveddate',
+  'rejecteddate',
+  'isactive',
+  'isdeleted',
+  'lcm',
+]);
 
 // GET all pregnancy applications
 
@@ -194,6 +213,19 @@ router.put('/', async (req, res, next) => {
   try {
     const id = req.body.transid;
     if (!id) return res.status(400).json({ message: 'transid required' });
+
+    const unauthorizedWorkflowFields = [...ADMIN_ONLY_UPDATE_FIELDS].filter((field) =>
+      Object.prototype.hasOwnProperty.call(req.body, field)
+    );
+    if (
+      unauthorizedWorkflowFields.length > 0 &&
+      normalizeRole(req.auth?.role) !== 'ADMIN'
+    ) {
+      return res.status(403).json({
+        message: 'Only an administrator may update pregnancy application workflow fields.',
+        fields: unauthorizedWorkflowFields,
+      });
+    }
 
     const fields = [
       'userid',

@@ -287,6 +287,13 @@ router.post('/', async (req, res, next) => {
 
     await poolConnect;
 
+    const authenticatedUserId = String(req.auth?.userId || '').trim();
+    const requestedUserId = String(userid).trim();
+    const isAdmin = String(req.auth?.role || '').toUpperCase() === 'ADMIN';
+    if (!authenticatedUserId || (!isAdmin && requestedUserId !== authenticatedUserId)) {
+      return res.status(403).json({ message: 'You can only create Daily Milk bookings for your authenticated account.' });
+    }
+
     const productResult = await pool.request()
       .input('productid', sql.VarChar(sql.MAX), productid)
       .query('SELECT TOP 1 name, price FROM dbo.tbl_dailymilkproducts WHERE transid = @productid;');
@@ -300,8 +307,7 @@ router.post('/', async (req, res, next) => {
       return res.status(400).json({ message: 'Invalid Daily Milk product quantity.' });
     }
 
-    // fallbacks / coercions for new payment fields
-    const computedTotal = serverPrice * serverQuantity * 30;
+    // Payment fields are server-calculated after the requested date range is validated.
     const computedPaid = 0;
 
 
@@ -316,17 +322,20 @@ router.post('/', async (req, res, next) => {
 
       const str = String(value).trim();
 
-      // Take only date part if ISO string comes in
-      const datePart = str.includes("T") ? str.split("T")[0] : str;
+      // Booking dates are date-only values. Reject malformed or impossible
+      // calendar dates instead of allowing JavaScript Date to normalize them.
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+      if (!match) return null;
 
-      const parts = datePart.split("-");
-      if (parts.length !== 3) return null;
+      const [, year, month, day] = match;
+      const parsed = new Date(Number(year), Number(month) - 1, Number(day));
+      if (
+        parsed.getFullYear() !== Number(year) ||
+        parsed.getMonth() !== Number(month) - 1 ||
+        parsed.getDate() !== Number(day)
+      ) return null;
 
-      const [y, m, d] = parts.map(Number);
-
-      if (!y || !m || !d) return null;
-
-      return new Date(y, m - 1, d);
+      return parsed;
     };
 
     const formatLocalYMD = (dt) => {
@@ -336,29 +345,22 @@ router.post('/', async (req, res, next) => {
       return `${y}-${m}-${d}`;
     };
 
-    console.log("booking dates:", bookingstartdate, bookingenddate);
-
-
-
     const startDate = parseLocalYMD(bookingstartdate);
     const endDate = parseLocalYMD(bookingenddate);
     // Daily status rows must use the trusted database price, not the client value.
     const dayAmount = serverPrice * serverQuantity;
 
-    if (!startDate || isNaN(startDate.getTime())) {
-      throw new Error("Invalid bookingstartdate");
-    }
-
-    if (!endDate || isNaN(endDate.getTime())) {
-      throw new Error("Invalid bookingenddate");
+    if (!startDate || isNaN(startDate.getTime()) || !endDate || isNaN(endDate.getTime())) {
+      return res.status(400).json({ message: 'bookingstartdate and bookingenddate must be valid YYYY-MM-DD dates.' });
     }
 
     if (endDate < startDate) {
-      throw new Error("bookingenddate cannot be before bookingstartdate");
+      return res.status(400).json({ message: 'bookingenddate cannot be before bookingstartdate.' });
     }
 
     const oneDayMs = 24 * 60 * 60 * 1000;
     const totalDays = Math.floor((endDate.getTime() - startDate.getTime()) / oneDayMs) + 1;
+    const computedTotal = serverPrice * serverQuantity * totalDays;
 
     
 
@@ -371,14 +373,14 @@ router.post('/', async (req, res, next) => {
       .input('transid', transid)
       .input('bookingid', bookingid)
       .input('dailymilkregistrationid', dailymilkregistrationid || null)
-      .input('userid', userid)
+      .input('userid', requestedUserId)
       .input('productid', productid)
       .input('productname', serverProduct.name)
       .input('price', serverPrice)
       .input('quantity', serverQuantity)
       .input('deliverytype', deliverytype)
-      .input('bookingstartdate', sql.Date, bookingstartdate)
-      .input('bookingenddate', sql.Date, bookingenddate)
+      .input('bookingstartdate', sql.Date, formatLocalYMD(startDate))
+      .input('bookingenddate', sql.Date, formatLocalYMD(endDate))
       .input('payment_status', 'PENDING')
       .input('payment_mode', null)
       .input('totalamount', computedTotal)

@@ -64,10 +64,10 @@ router.get('/:id', async (req, res, next) => {
         FROM tbl_menu
        WHERE transid = @transid AND isactive = 1;
       `);
-    if (menuRes.recordset.length === 0) {
+    const m = menuRes.recordset && menuRes.recordset[0];
+    if (!m) {
       return res.status(404).json({ message: 'Menu not found' });
     }
-    const m = menuRes.recordset[0];
     m.sections = await getSections(m.transid);
        res.json({Response:[m]});
   } catch (err) {

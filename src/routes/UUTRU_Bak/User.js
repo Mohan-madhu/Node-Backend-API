@@ -3,7 +3,11 @@ const express = require('express');
 const router  = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_uutru');
 
-// GET all users, with username/password from tbl_login
+const stripPasswordFields = (record) => Object.fromEntries(
+  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
+);
+
+// GET all users with login identity (never the password)
 router.get('/', async (req, res, next) => {
   try {
     await poolConnect;
@@ -11,11 +15,10 @@ router.get('/', async (req, res, next) => {
       .query(`
         SELECT 
           u.*, 
-          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username,
-          (SELECT TOP 1 password FROM tbl_login WHERE userid = u.transid) AS password
+          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username
         FROM tbl_users u;
       `);
-   res.json({Response:result.recordset});
+   res.json({Response:result.recordset.map(stripPasswordFields)});
   } catch (err) {
     next(err);
   }
@@ -30,15 +33,14 @@ router.get('/:id', async (req, res, next) => {
       .query(`
         SELECT 
           u.*, 
-          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username,
-          (SELECT TOP 1 password FROM tbl_login WHERE userid = u.transid) AS password
+          (SELECT TOP 1 username FROM tbl_login WHERE userid = u.transid) AS username
         FROM tbl_users u
         WHERE u.transid = @transid;
       `);
     if (result.recordset.length === 0) {
       return res.status(404).json({ message: 'Not found' });
     }
-  res.json({Response:result.recordset});
+  res.json({Response:result.recordset.map(stripPasswordFields)});
   } catch (err) {
     next(err);
   }

@@ -81,8 +81,10 @@ const ensureConversation = async ({ userid, registrationid, actorid }) => {
 // Admin inbox: includes only users who have started a complaint conversation.
 router.get('/admin/conversations', async (req, res, next) => {
   try {
-    await poolConnect;
-    const adminid = String(req.query.adminid || '').trim();
+      await poolConnect;
+    // The authenticated subject is authoritative; never let the client pick
+    // an administrator via a query parameter.
+    const adminid = String(req.auth?.userId || '').trim();
     if (!(await validateAdmin(adminid))) {
       return res.status(403).json({ message: 'Admin access is required.' });
     }
@@ -149,8 +151,8 @@ router.get('/user/:userid', async (req, res, next) => {
   try {
     await poolConnect;
     const userid = String(req.params.userid || '').trim();
-    const readerid = String(req.query.readerid || '').trim();
-    const readerrole = normalizeRole(req.query.readerrole);
+    const readerid = String(req.auth?.userId || '').trim();
+    const readerrole = normalizeRole(req.auth?.role);
 
     if (!userid || !(await validateReader({ userid, readerid, readerrole }))) {
       return res.status(403).json({ message: 'You cannot access this conversation.' });
@@ -203,8 +205,8 @@ router.post('/message', async (req, res, next) => {
   try {
     await poolConnect;
     const userid = String(req.body.userid || '').trim();
-    const senderid = String(req.body.senderid || '').trim();
-    const senderrole = normalizeRole(req.body.senderrole);
+    const senderid = String(req.auth?.userId || '').trim();
+    const senderrole = normalizeRole(req.auth?.role);
     const message = normalizeText(req.body.message);
 
     if (!userid || !senderid || !['USER', 'ADMIN'].includes(senderrole)) {
@@ -283,8 +285,8 @@ router.put('/read', async (req, res, next) => {
   try {
     await poolConnect;
     const userid = String(req.body.userid || '').trim();
-    const readerid = String(req.body.readerid || '').trim();
-    const readerrole = normalizeRole(req.body.readerrole);
+    const readerid = String(req.auth?.userId || '').trim();
+    const readerrole = normalizeRole(req.auth?.role);
 
     if (!userid || !(await validateReader({ userid, readerid, readerrole }))) {
       return res.status(403).json({ message: 'You cannot update this conversation.' });
