@@ -1,3 +1,4 @@
+const { buildOrderPartners } = require('./orderAnalyticsGroups');
 const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
@@ -11,6 +12,8 @@ const ensureOrderOwner = (req, userid) =>
     ? null
     : { status: 403, message: 'You can only access your own order.' };
 
+// The payment and stock update commits together. Check the current row at each transition.
+const canFulfillSql = "(UPPER(LTRIM(RTRIM(ISNULL(paymentmode, '')))) NOT IN ('ONLINE','RAZORPAY') OR UPPER(LTRIM(RTRIM(paymentstatus))) = 'PAID')";
 const normalizeOrderStatus = (value) => String(value || '').trim().toLowerCase();
 const canTransitionOrder = (from, to) => {
   const current = normalizeOrderStatus(from);
@@ -221,99 +224,7 @@ router.get('/GroceryOrdersDashboard', async (req, res, next) => {
       pendingorders: summaryRaw.pendingorders || 0
     };
 
-    const partnerMap = {};
-
-    partnersRaw.forEach((partner) => {
-      const partnerId = partner.mappedpartnerid || 'NO_PARTNER';
-
-      partnerMap[partnerId] = {
-        mappedpartnerid: partner.mappedpartnerid,
-        partnername: partner.partnername,
-        totalorders: partner.totalorders || 0,
-        totalusers: partner.totalusers || 0,
-        totalamount: partner.totalamount || 0,
-        users: []
-      };
-    });
-
-    ordersRaw.forEach((order) => {
-      const partnerId = order.mappedpartnerid || 'NO_PARTNER';
-
-      if (!partnerMap[partnerId]) {
-        partnerMap[partnerId] = {
-          mappedpartnerid: order.mappedpartnerid,
-          partnername: order.partnername || null,
-          totalorders: order.partnerordercount || 0,
-          totalusers: order.partnerusercount || 0,
-          totalamount: order.partnergrandtotal || 0,
-          users: []
-        };
-      }
-
-      let userObj = partnerMap[partnerId].users.find(
-        (u) => u.userid === order.userid
-      );
-
-      if (!userObj) {
-        userObj = {
-          userid: order.userid,
-          username: order.username,
-          userordercount: order.userordercount || 0,
-          usergrandtotal: order.usergrandtotal || 0,
-          isdailymilkuser: order.isdailymilkuser,
-          usersummary: {
-            totalorders: order.userordercount || 0,
-            totalamount: order.usergrandtotal || 0
-          },
-          orders: []
-        };
-
-        partnerMap[partnerId].users.push(userObj);
-      }
-
-      userObj.orders.push({
-        productorderid: order.productorderid,
-        ordertime: order.ordertime,
-        orderdate: order.orderdate,
-        orderstatus: order.orderstatus,
-
-        itemtotal: order.itemtotal || 0,
-        deliverycharge: order.deliverycharge || 0,
-        tax: order.tax || 0,
-        ordergrandtotal: order.ordergrandtotal || 0,
-
-        itemcount: order.itemcount || 0,
-        itemqty: order.itemqty || 0,
-
-        deliveryaddress: order.deliveryaddress,
-        deliverycity: order.deliverycity,
-        deliverystate: order.deliverystate,
-        deliverypincode: order.deliverypincode,
-        latitude: order.latitude,
-        longitude: order.longitude,
-
-        orderplaced: order.orderplaced,
-        orderconfirmed: order.orderconfirmed,
-        orderpacked: order.orderpacked,
-        orderoutofdelivery: order.orderoutofdelivery,
-        orderdelivered: order.orderdelivered,
-        ordercancelled: order.ordercancelled,
-
-        orderplacedtime: order.orderplacedtime,
-        orderconfirmedtime: order.orderconfirmedtime,
-        orderpackedtime: order.orderpackedtime,
-        orderoutofdeliverytime: order.orderoutofdeliverytime,
-        orderdeliveredtime: order.orderdeliveredtime,
-        ordercancelledtime: order.ordercancelledtime,
-
-        orderdata: order.orderdata,
-        partnerpayoutapplicationid: order.partnerpayoutapplicationid,
-        partnerpayoutapplicationstatus: order.partnerpayoutapplicationstatus,
-        partnerpayoutpaid: order.partnerpayoutpaid,
-      });
-    });
-
-    const partners = Object.values(partnerMap);
+    const partners = buildOrderPartners(ordersRaw, partnersRaw);
 
     res.json({
       summary,
@@ -404,99 +315,7 @@ router.get('/PayoutOrdersDashboard', async (req, res, next) => {
       pendingorders: summaryRaw.pendingorders || 0
     };
 
-    const partnerMap = {};
-
-    partnersRaw.forEach((partner) => {
-      const partnerId = partner.mappedpartnerid || 'NO_PARTNER';
-
-      partnerMap[partnerId] = {
-        mappedpartnerid: partner.mappedpartnerid,
-        partnername: partner.partnername,
-        totalorders: partner.totalorders || 0,
-        totalusers: partner.totalusers || 0,
-        totalamount: partner.totalamount || 0,
-        users: []
-      };
-    });
-
-    ordersRaw.forEach((order) => {
-      const partnerId = order.mappedpartnerid || 'NO_PARTNER';
-
-      if (!partnerMap[partnerId]) {
-        partnerMap[partnerId] = {
-          mappedpartnerid: order.mappedpartnerid,
-          partnername: order.partnername || null,
-          totalorders: order.partnerordercount || 0,
-          totalusers: order.partnerusercount || 0,
-          totalamount: order.partnergrandtotal || 0,
-          users: []
-        };
-      }
-
-      let userObj = partnerMap[partnerId].users.find(
-        (u) => u.userid === order.userid
-      );
-
-      if (!userObj) {
-        userObj = {
-          userid: order.userid,
-          username: order.username,
-          userordercount: order.userordercount || 0,
-          usergrandtotal: order.usergrandtotal || 0,
-          isdailymilkuser: order.isdailymilkuser,
-          usersummary: {
-            totalorders: order.userordercount || 0,
-            totalamount: order.usergrandtotal || 0
-          },
-          orders: []
-        };
-
-        partnerMap[partnerId].users.push(userObj);
-      }
-
-      userObj.orders.push({
-        productorderid: order.productorderid,
-        ordertime: order.ordertime,
-        orderdate: order.orderdate,
-        orderstatus: order.orderstatus,
-
-        itemtotal: order.itemtotal || 0,
-        deliverycharge: order.deliverycharge || 0,
-        tax: order.tax || 0,
-        ordergrandtotal: order.ordergrandtotal || 0,
-
-        itemcount: order.itemcount || 0,
-        itemqty: order.itemqty || 0,
-
-        deliveryaddress: order.deliveryaddress,
-        deliverycity: order.deliverycity,
-        deliverystate: order.deliverystate,
-        deliverypincode: order.deliverypincode,
-        latitude: order.latitude,
-        longitude: order.longitude,
-
-        orderplaced: order.orderplaced,
-        orderconfirmed: order.orderconfirmed,
-        orderpacked: order.orderpacked,
-        orderoutofdelivery: order.orderoutofdelivery,
-        orderdelivered: order.orderdelivered,
-        ordercancelled: order.ordercancelled,
-
-        orderplacedtime: order.orderplacedtime,
-        orderconfirmedtime: order.orderconfirmedtime,
-        orderpackedtime: order.orderpackedtime,
-        orderoutofdeliverytime: order.orderoutofdeliverytime,
-        orderdeliveredtime: order.orderdeliveredtime,
-        ordercancelledtime: order.ordercancelledtime,
-
-        orderdata: order.orderdata,
-        partnerpayoutapplicationid: order.partnerpayoutapplicationid,
-        partnerpayoutapplicationstatus: order.partnerpayoutapplicationstatus,
-        partnerpayoutpaid: order.partnerpayoutpaid,
-      });
-    });
-
-    const partners = Object.values(partnerMap);
+    const partners = buildOrderPartners(ordersRaw, partnersRaw);
 
     res.json({
       summary,
@@ -1398,7 +1217,7 @@ router.put('/status', async (req, res, next) => {
     await poolConnect;
     const currentResult = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-      .query('SELECT TOP 1 orderstatus FROM dbo.tbl_product_orders WHERE productorderid = @productorderid;');
+      .query('SELECT TOP 1 orderstatus, userid FROM dbo.tbl_product_orders WHERE productorderid = @productorderid;');
     const currentStatus = currentResult.recordset?.[0]?.orderstatus;
     if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
     if (!canTransitionOrder(currentStatus, orderstatus)) {
@@ -1406,6 +1225,12 @@ router.put('/status', async (req, res, next) => {
       return res.status(conflict.status).json({ message: conflict.message });
     }
 
+    if (normalizeOrderStatus(orderstatus) === 'cancelled') {
+      const denial = ensureOrderOwner(req, currentResult.recordset[0].userid);
+      if (denial) return res.status(denial.status).json({ message: denial.message });
+      const result = await cancelProductOrder({ productorderid, ordercalcelledby: luu, luu });
+      return res.status(result.status).json({ message: result.message });
+    }
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderstatus', sql.VarChar(sql.MAX), orderstatus)
@@ -1672,7 +1497,7 @@ async function cancelProductOrder({
     orderRequest.input('productorderid', sql.VarChar(sql.MAX), productorderid);
 
     const orderResult = await orderRequest.query(`
-       SELECT ordercancelled, orderstatus, stockdeducted
+       SELECT ordercancelled, orderstatus, stockdeducted, paymentstatus
       FROM tbl_product_orders WITH (UPDLOCK, ROWLOCK)
       WHERE productorderid = @productorderid;
     `);
@@ -1686,6 +1511,12 @@ async function cancelProductOrder({
     if (Number(order.ordercancelled) === 1) {
       await transaction.rollback();
       return { status: 200, message: 'Order is already cancelled.' };
+    }
+
+    if (ordercancelledreason === 'Online payment not completed' &&
+        String(order.paymentstatus || '').trim().toLowerCase() === 'paid') {
+      await transaction.rollback();
+      return { status: 409, message: 'Payment already received. Check My Orders.' };
     }
 
     if (normalizeOrderStatus(order.orderstatus) === 'delivered') {

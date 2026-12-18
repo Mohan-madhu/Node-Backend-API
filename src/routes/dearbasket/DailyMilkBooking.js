@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { firstMilkDate } = require('./dailyMilkFirstDate');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 // GET all DailyMilkProducts
@@ -14,38 +15,43 @@ router.get('/', async (req, res, next) => {
   }
 });
 router.get('/with-delivery-type', async (req, res, next) => {
+  const role = String(req.auth?.role || '').trim().toUpperCase();
+  const partnerId = String(req.auth?.userId || '').trim();
+  const admin = role === 'ADMIN';
+  if (!admin && (!partnerId || !['PARTNER', 'DELIVERYPARTNER'].includes(role))) {
+    return res.status(403).json({ message: 'Daily Milk operational access required.' });
+  }
   try {
     await poolConnect;
-    const result = await pool.request()
-      .query(`SELECT 
-    a.transid,
-    a.bookingid,
-    a.dailymilkregistrationid,
-    a.userid,
-    a.productid,
-    a.productname,
-    a.price,
-    a.quantity,
-    a.bookingstartdate,
-    a.bookingenddate,
-    a.status,
-    a.payment_status,
-    a.payment_mode,
-    a.totalamount,
-    a.paidamount,
-    a.mappedpartnerid,
-    
-    -- Custom value instead of deliverytype
-    coalesce( b.milkdeliverytype,'Not Configured') AS deliverytype
-
-FROM tbl_dailymilkbooking a inner join tbl_user b on a.userid = b.transid 
-`);
+    const request = pool.request();
+    if (!admin) request.input('partnerId', sql.VarChar, partnerId);
+    const result = await request.query(`
+      SELECT b.transid, b.bookingid, b.dailymilkregistrationid, b.userid,
+             b.productid, b.productname, b.price, b.quantity,
+             b.bookingstartdate, b.bookingenddate, b.status, b.payment_status,
+             b.payment_mode, b.totalamount, ISNULL(b.paidamount, 0) AS paidamount,
+             b.mappedpartnerid,
+             COALESCE(NULLIF(LTRIM(RTRIM(b.deliverytype)), ''), u.milkdeliverytype, 'Not Configured') AS deliverytype,
+             CAST(ISNULL(deliveries.litres, 0) * COALESCE(TRY_CONVERT(decimal(18,4), b.price), 0) AS decimal(18,2)) AS received_fullamount
+      FROM dbo.tbl_dailymilkbooking b
+      JOIN dbo.tbl_user u ON u.transid = b.userid
+      OUTER APPLY (
+        SELECT SUM(
+          (COALESCE(TRY_CONVERT(decimal(18,4), s.adjustedquantity), TRY_CONVERT(decimal(18,4), s.quantity), 0)
+           + COALESCE(TRY_CONVERT(decimal(18,4), s.extra), 0))
+        ) AS litres
+        FROM dbo.tbl_dailymilkstatus s
+        WHERE s.dailymilkbookingid = b.transid AND s.cancelled IS NULL
+          AND TRY_CONVERT(int, s.received) = 1
+      ) deliveries
+      ${admin ? '' : 'WHERE b.mappedpartnerid = @partnerId'};
+    `);
+    res.set('Cache-Control', 'no-store');
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
 });
-
 
 router.get('/active-bookings', async (req, res, next) => {
   try {
@@ -80,6 +86,7 @@ router.get('/DailyMilkApproval', async (req, res, next) => {
           a.totalamount,
           a.paidamount,
           a.payment_time,
+          a.transid AS dailymilkbookingid,
           b.transid,
           b.userid,
           b.name,
@@ -152,6 +159,7 @@ ORDER BY
 
 router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'no-store');
     await poolConnect;
 
     const result = await pool.request()
@@ -172,6 +180,8 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             b.bookingenddate,
             b.status AS booking_status,
             b.payment_status,
+            CAST(ISNULL(b.paidamount, 0) AS decimal(18,2)) AS paidamount,
+            b.totalamount,
             s.date,
             s.cancelled,
             s.received,
@@ -197,6 +207,9 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             MAX(bookingenddate) AS bookingenddate,
             MAX(booking_status) AS booking_status,
             MAX(payment_status) AS payment_status,
+            MAX(paidamount) AS paidamount,
+            MAX(totalamount) AS totalamount,
+            SUM(CASE WHEN cancelled IS NOT NULL THEN payable_quantity ELSE 0 END) AS cancelled_quantity,
             SUM(CASE WHEN cancelled IS NULL THEN payable_quantity ELSE 0 END) AS total_qty,
             SUM(CASE WHEN cancelled IS NULL THEN extra ELSE 0 END) AS total_extra,
             SUM(CASE WHEN cancelled IS NULL THEN payable_quantity * price ELSE 0 END) AS baseamount,
@@ -207,14 +220,17 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             SUM(CASE WHEN cancelled IS NULL AND received_flag = 1 THEN extra * price ELSE 0 END) AS received_extraamount
           FROM payment_rows
           GROUP BY dailymilkstatusid
+        ), amounts AS (
+          SELECT *,
+            baseamount + extraamount AS fullamount,
+            CAST(received_baseamount + received_extraamount AS decimal(18,2)) AS received_fullamount
+          FROM totals
         )
         SELECT *,
-          baseamount + extraamount AS fullamount,
-          received_baseamount + received_extraamount AS received_fullamount,
-          (baseamount + extraamount) - (received_baseamount + received_extraamount) AS balanceamount,
+          CASE WHEN received_fullamount > paidamount THEN received_fullamount - paidamount ELSE 0 END AS balanceamount,
           'Match Found' AS match_status,
-          CASE WHEN (baseamount + extraamount) <= (received_baseamount + received_extraamount) THEN 1 ELSE 0 END AS payment_status1
-        FROM totals;
+          CASE WHEN received_fullamount > 0 AND paidamount >= received_fullamount THEN 1 ELSE 0 END AS payment_status1
+        FROM amounts;
       `);
     res.json({ Response: result.recordset });
   } catch (err) {
@@ -285,6 +301,22 @@ router.post('/', async (req, res, next) => {
       });
     }
 
+    // Renewals continue from the previous booking. New subscriptions use IST
+    // at submission even when the customer opened the picker before the cutoff.
+    if (Number(renewal) !== 1) {
+      const earliest = firstMilkDate();
+      const start = String(bookingstartdate).split('T')[0];
+      const parsed = new Date(start);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== start) {
+        return res.status(400).json({ message: 'Invalid Daily Milk start date.' });
+      }
+      if (start < earliest) {
+        return res.status(400).json({
+          message: `Earliest Daily Milk start date is ${earliest}. Please select that date or later.`,
+        });
+      }
+    }
+
     await poolConnect;
 
     const authenticatedUserId = String(req.auth?.userId || '').trim();
@@ -296,12 +328,22 @@ router.post('/', async (req, res, next) => {
 
     const productResult = await pool.request()
       .input('productid', sql.VarChar(sql.MAX), productid)
-      .query('SELECT TOP 1 name, price FROM dbo.tbl_dailymilkproducts WHERE transid = @productid;');
+      .input('userid', sql.VarChar(sql.MAX), userid)
+      .query(`
+        SELECT TOP 1 p.name, p.price, u.milkdeliverytype
+        FROM dbo.tbl_dailymilkproducts p
+        LEFT JOIN dbo.tbl_user u ON u.transid = @userid
+        WHERE p.transid = @productid;
+      `);
     const serverProduct = productResult.recordset?.[0];
     if (!serverProduct) {
       return res.status(400).json({ message: 'The selected Daily Milk product is unavailable.' });
     }
     const serverPrice = Number(serverProduct.price);
+    const assignedSlot = String(serverProduct.milkdeliverytype || '').trim().toLowerCase();
+    const bookingSlot = Number(renewal) === 1 ? deliverytype
+      : assignedSlot === 'morning' ? 'Morning'
+      : assignedSlot === 'evening' ? 'Evening' : deliverytype;
     const serverQuantity = Number(quantity);
     if (!Number.isFinite(serverPrice) || serverPrice <= 0 || !Number.isFinite(serverQuantity) || serverQuantity <= 0) {
       return res.status(400).json({ message: 'Invalid Daily Milk product quantity.' });
@@ -706,128 +748,43 @@ router.put('/', async (req, res, next) => {
 });
 
 router.put('/DailyMilkStatusUpdate', async (req, res, next) => {
+  const { transid, userid, dailymilkbookingid, status, luu } = req.body;
+  if (!transid || !userid || !dailymilkbookingid || ![1, 2].includes(status)) {
+    return res.status(400).json({ message: 'Refresh approvals and select a pending booking.' });
+  }
+  const transaction = new sql.Transaction(pool);
   try {
-    const paymentFields = ['payment_status', 'payment_mode', 'totalamount', 'paidamount', 'payment_time'];
-    if (paymentFields.some((field) => req.body[field] !== undefined)) {
-      return res.status(400).json({
-        message: 'Payment state can only be changed by the verified Razorpay payment flow.',
-      });
-    }
-    const id = req.body.transid;
-    const userid = req.body.userid;
-    const dailymilkbookingid = req.body.dailymilkbookingid;
-
-    const allowedFields = [
-      'bookingid',
-      'dailymilkregistrationid',
-      'userid',
-      'productid',
-      'productname',
-      'price',
-      'quantity',
-      'deliverytype',
-      'status',
-      'bookingstartdate',
-      'bookingenddate',
-      // NEW payment fields
-      'payment_status',
-      'payment_mode',
-      'totalamount',
-      'paidamount',
-      'payment_time',
-      //'mappedpartnerid',
-      'luu'
-    ];
-
     await poolConnect;
-    const request1 = pool.request();
-
-
-    const checkResult = await request1
-      .input('userid', userid)
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    const result = await new sql.Request(transaction)
+      .input('booking', sql.VarChar, dailymilkbookingid)
+      .input('registration', sql.VarChar, transid)
+      .input('userid', sql.VarChar, userid)
+      .input('status', sql.Int, status)
+      .input('luu', sql.VarChar, luu || null)
       .query(`
-    SELECT TOP 1 mappedpartnerid
-    FROM tbl_user
-    WHERE transid = @userid
-      AND mappedpartnerid IS NOT NULL
-  `);
-
-
-    if (checkResult.recordset.length === 0) {
-      return res.status(500).json({
-        message: 'The Daily Milk User is not mapped to any partner. Map the user to a partner before updating the booking.'
-      });
+        UPDATE b SET status = @status, luu = @luu, lum = DATEADD(MINUTE,330,GETUTCDATE()),
+          mappedpartnerid = u.mappedpartnerid
+        FROM tbl_dailymilkbooking b JOIN tbl_user u ON u.transid = b.userid
+        WHERE b.transid = @booking AND b.dailymilkregistrationid = @registration
+          AND b.userid = @userid AND b.status = 0
+          AND (@status = 2 OR NULLIF(LTRIM(RTRIM(u.mappedpartnerid)), '') IS NOT NULL);
+        SELECT @@ROWCOUNT AS affected, CASE WHEN @status = 1 AND EXISTS (
+          SELECT 1 FROM tbl_user WHERE transid = @userid AND NULLIF(LTRIM(RTRIM(mappedpartnerid)), '') IS NULL
+        ) THEN 1 ELSE 0 END AS missingPartner;
+      `);
+    if (result.recordset[0].affected !== 1) {
+      await transaction.rollback();
+      const message = result.recordset[0].missingPartner
+        ? 'The Daily Milk user is not mapped to any partner.'
+        : 'Booking no longer pending. Refresh the approval list.';
+      return res.status(409).json({ message });
     }
-
-    // 👇 get the value into a variable
-    const mappedPartnerId = checkResult.recordset[0].mappedpartnerid;
-
-
-    const updates = [];
-    const request = pool.request();
-    request.input('transid', id);
-
-    allowedFields.forEach(f => {
-      if (req.body[f] !== undefined) {
-        updates.push(`${f} = @${f}`);
-        if (f === 'price' || f === 'quantity' || f === 'totalamount' || f === 'paidamount') {
-          request.input(f, req.body[f]);
-        } else if (f === 'bookingstartdate' || f === 'bookingenddate') {
-          request.input(f, req.body[f]);
-        } else if (f === 'payment_time') {
-          request.input(f, req.body[f] ? new Date(req.body[f]) : null);
-        } else {
-          request.input(f, req.body[f]);
-        }
-      }
-    });
-
-    if (updates.length === 0) {
-      return res.status(400).json({ message: 'No valid fields provided to update.' });
-    }
-
-    updates.push('mappedpartnerid = @mappedpartnerid');
-    request.input('mappedpartnerid', mappedPartnerId);
-
-
-    const setClause = updates.join(', ') + ', lum = DATEADD(MINUTE, 330, GETUTCDATE())';
-
-
-
-
-
-
-
-    const result = await request.query(`
-        UPDATE tbl_dailymilkbooking
-        SET ${setClause}
-        WHERE dailymilkregistrationid = @transid;
-        SELECT @@ROWCOUNT AS affected;
-    `);
-
-
-    // ONLY generate orderid when booking is approved
-    if (req.body.status === 1) {
-
-      const request2 = pool.request();
-      request2.input('dailymilkbookingid', dailymilkbookingid);
-
-      await request2.query(`
-  UPDATE dms
-SET dms.mappedpartnerid = dmb.mappedpartnerid
-FROM tbl_dailymilkstatus dms
-JOIN tbl_dailymilkbooking dmb
-    ON dmb.transid = dms.dailymilkbookingid
-   AND CAST(dmb.rcm AS DATE) = CAST(getdate() AS DATE)
-
-   where dms.mappedpartnerid is null
-
-
-  `);
-
-
-      await request2.query(`
-  
+    if (status === 1) {
+      await new sql.Request(transaction).input('booking', sql.VarChar, dailymilkbookingid).query(`
+        UPDATE s SET mappedpartnerid = b.mappedpartnerid
+        FROM tbl_dailymilkstatus s JOIN tbl_dailymilkbooking b ON b.transid = s.dailymilkbookingid
+        WHERE b.transid = @booking;
 ;WITH base AS (
   SELECT
     s.transid,
@@ -837,7 +794,7 @@ JOIN tbl_dailymilkbooking dmb
     RIGHT(s.mappedpartnerid, CHARINDEX('-', REVERSE(s.mappedpartnerid)) - 1) AS partner_code,
     s.rcm
   FROM tbl_dailymilkstatus s
-  WHERE s.mappedpartnerid IS NOT NULL
+  WHERE s.mappedpartnerid IS NOT NULL AND s.dailymilkbookingid = @booking AND s.orderid IS NULL
 ),
 existing_max AS (
   SELECT
@@ -891,28 +848,16 @@ SET s.orderid =
 FROM tbl_dailymilkstatus s
 JOIN pending p ON p.status_pk = s.transid
 WHERE s.orderid IS NULL;
-
-
-
-
-  `);
+      `);
     }
-
-
-
-    if (result.recordset[0].affected === 0) {
-      return res.status(404).json({ message: 'Daily milk booking not found with the provided transid.' });
-    }
-
+    await transaction.commit();
     res.json({ message: 'Daily milk booking updated successfully.' });
-
   } catch (err) {
-    console.error("Error updating daily milk booking:", err);
+    await transaction.rollback().catch(() => {});
     next(err);
   }
 });
 
-// Mark a daily milk booking as paid
 router.put('/DailyMilkMarkPaid', async (req, res, next) => {
   return res.status(410).json({
     message: 'Manual payment marking is disabled. Complete and verify payment through Razorpay.',

@@ -167,7 +167,7 @@ const authorizeRequest = (req, res, next) => {
   ) {
     const allowedRoles = path === "/DailyMilkBooking"
       ? ADMIN
-      : ADMIN_OR_PARTNER;
+      : path === "/DailyMilkBooking/with-delivery-type" ? ADMIN_OR_DELIVERY : ADMIN_OR_PARTNER;
     return roleAllowed(req, allowedRoles)
       ? next()
       : res.status(403).json({ message: "Daily Milk operational access required." });
@@ -264,18 +264,32 @@ const authorizeRequest = (req, res, next) => {
       : res.status(403).json({ message: "Admin authorization required." });
   }
 
+  if (/^\/DailyMilkStatus\/Dashboard$/i.test(path)) {
+    return method === "GET" && roleAllowed(req, ADMIN_OR_DELIVERY)
+      ? next()
+      : res.status(403).json({ message: "Admin or delivery partner authorization required." });
+  }
+
   if (
     path === "/DailyMilkBooking/DailyMilkApproval" ||
-    path === "/DailyMilkStatus/DailyMilkAccountsDashboard" ||
-    path === "/DailyMilkStatus/Dashboard"
+    path === "/DailyMilkStatus/DailyMilkAccountsDashboard"
   ) {
     return roleAllowed(req, ADMIN)
       ? next()
       : res.status(403).json({ message: "Admin authorization required." });
   }
 
+  // Checkout validates ownership and prices before inserting the order and lines.
+  if (/^\/DearKitchen\/Orders\/checkout$/i.test(path) && method === "POST") {
+    return normalizeRole(req.auth?.role) === "USER"
+      ? next()
+      : res.status(403).json({ message: "Customer authorization required." });
+  }
+
   if (path.startsWith("/DearKitchen/Orders") && isMutation(method)) {
-    return roleAllowed(req, ADMIN_OR_KITCHEN) || roleAllowed(req, ADMIN_OR_DELIVERY)
+    const customerCancellation = method === "PUT" && path === "/DearKitchen/Orders" &&
+      normalizeRole(req.auth?.role) === "USER" && req.body?.orderstatus === "Cancelled";
+    return customerCancellation || roleAllowed(req, ADMIN_OR_KITCHEN) || roleAllowed(req, ADMIN_OR_DELIVERY)
       ? next()
       : res.status(403).json({ message: "Kitchen or delivery authorization required." });
   }

@@ -1,6 +1,7 @@
 // routes/API/DEARBASKET/User.js
 const express = require('express');
 const router = express.Router();
+const checkAssignment = require('./dailyMilkAssignment');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 const authenticate = require('./middleware/authenticate');
 const { requireRoles } = require('./middleware/authorize');
@@ -340,6 +341,19 @@ router.get('/user-details/:userid', async (req, res, next) => {
 });
 
 
+router.get('/daily-milk-partner/:userid', async (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const result = await checkAssignment(req.auth, req.params.userid);
+    if (result.forbidden) {
+      return res.status(403).json({ message: 'Only your own delivery assignment is available.' });
+    }
+    return res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/dailymilk-active-check/:userid', async (req, res, next) => {
   try {
     await poolConnect;
@@ -347,7 +361,11 @@ router.get('/dailymilk-active-check/:userid', async (req, res, next) => {
     const result = await pool.request()
       .input('userid', sql.VarChar, req.params.userid)
       .query(`
-        select count(transid) as status from tbl_dailymilkbooking where bookingenddate  >= convert(date,getdate()) and bookingstartdate <= convert(date,GETdate()) and rcu  = @userid
+        SELECT TOP 1 1 AS status, u.mappedpartnerid
+        FROM tbl_dailymilkbooking b JOIN tbl_user u ON b.userid = u.transid
+        WHERE b.userid = @userid AND b.status = 1 AND b.mappedpartnerid = u.mappedpartnerid
+          AND CONVERT(date, DATEADD(MINUTE, 330, GETUTCDATE()))
+            BETWEEN CONVERT(date, b.bookingstartdate) AND CONVERT(date, b.bookingenddate)
       `);
 
     res.json({ Response: safeRecords(result.recordset) });

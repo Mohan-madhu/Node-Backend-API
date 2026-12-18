@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { normalizeRole } = require('./auth/jwt');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 // GET all DailyMilkStatus
@@ -63,10 +64,28 @@ router.get('/Dates_old/:id', async (req, res, next) => {
 
 router.get('/DailyMilkAccountsDashboard', async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'no-store');
     await poolConnect;
-    const result = await pool.request()
-      .query('select * from fn_dailymilkaccountsdashboard()');
-    res.json({ Response: result.recordset });
+    const result = await pool.request().query(`
+      SELECT a.*, b.paidamount AS booking_paidamount
+      FROM fn_dailymilkaccountsdashboard() AS a
+      LEFT JOIN tbl_dailymilkbooking AS b
+        ON b.transid = a.dailymilkstatusid AND b.userid = a.userid
+    `);
+    const accounts = result.recordset.map(({ booking_paidamount, ...row }) => {
+      // A historical paid flag can predate subsequent deliveries.
+      const delivered = Math.round(Number(row.received_fullamount ??
+        (row.received_quantity * row.price)) * 100);
+      const paid = Math.round(Number(booking_paidamount) * 100);
+      const known = booking_paidamount != null && paid >= 0 && delivered >= 0;
+      return {
+        ...row,
+        paidamount: booking_paidamount,
+        balanceamount: known ? Math.max(0, delivered - paid) / 100 : null,
+        payment_status: known && delivered > 0 ? Number(paid >= delivered) : null,
+      };
+    });
+    res.json({ Response: accounts });
   } catch (err) {
     next(err);
   }
@@ -74,6 +93,13 @@ router.get('/DailyMilkAccountsDashboard', async (req, res, next) => {
 
 router.get('/Dashboard', async (req, res, next) => {
   try {
+    const role = normalizeRole(req.auth?.role);
+    const partnerId = String(req.auth?.userId || '').trim();
+    const admin = role === 'ADMIN';
+    if (!admin && (!partnerId || !['PARTNER', 'DELIVERYPARTNER'].includes(role))) {
+      return res.status(403).json({ message: 'Dashboard access denied.' });
+    }
+    res.set('Cache-Control', 'no-store');
     await poolConnect;
 
     let { from, to } = req.query;
@@ -89,10 +115,12 @@ router.get('/Dashboard', async (req, res, next) => {
 
     request.input("FromDate", sql.Date, from);
     request.input("ToDate", sql.Date, to);
+    if (!admin) request.input("PartnerId", sql.VarChar, partnerId);
 
     const result = await request.query(`
-      SELECT * 
+      SELECT *
       FROM dbo.fn_DailyMilkDashboard(@FromDate, @ToDate)
+      ${admin ? '' : 'WHERE mappedpartnerid = @PartnerId'}
     `);
 
     res.json({ Response: result.recordset });

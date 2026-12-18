@@ -945,11 +945,22 @@ router.put('/', async (req, res, next) => {
       luu: req.body.luu || null
     });
 
+    const kitchenSyncResult = await syncKitchenOrdersByPayout({
+      transaction,
+      payoutapplicationid,
+      payoutapplicationstatus: currentStatus,
+      payoutapplicationorderids: currentOrderIds,
+      markPaid,
+      clearPayoutId: false,
+      luu: req.body.luu || null
+    });
+
     await transaction.commit();
 
     res.json({
       message: 'Payout application updated successfully.',
       updatedOrders: syncResult.updatedOrders,
+      updatedKitchenOrders: kitchenSyncResult.updatedOrders,
       matchedColumns: syncResult.matchedColumns
     });
   } catch (err) {

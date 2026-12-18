@@ -14,6 +14,7 @@ require("dotenv").config();
 const express = require("express");
 const crypto = require("crypto");
 const Razorpay = require("razorpay");
+const checkAssignment = require("./dailyMilkAssignment");
 const { pool, poolConnect, sql } = require("../../config/db_dearbasket");
 const {
   verifyPaymentSignature,
@@ -53,6 +54,9 @@ function normalizeOrderType(value) {
   const type = String(value || "").trim().toUpperCase();
   return type === "DK" || type === "DEARKITCHEN" || type === "DEAR_KITCHEN" ? "DK" : type === "GROCERY" ? "GROCERY" : null;
 }
+
+const { slotOpen } = require('./Dear-Kitchen/kitchenSlot');
+const { checkGrocery } = require('./groceryCheckout');
 
 async function getOrder(orderType, orderId) {
   const { table, idColumn } = orderTable(orderType);
@@ -198,25 +202,14 @@ async function deductOrderStock(transaction, orderId) {
 
   const lines = linesResult.recordset || [];
 
-  if (lines.length === 0) {
-    await new sql.Request(transaction)
-      .input("orderid", sql.VarChar(sql.MAX), String(orderId))
-      .query(`
-        UPDATE dbo.tbl_product_orders
-        SET stockdeducted = 1, lum = ${IST_NOW_SQL}
-        WHERE productorderid = @orderid;
-      `);
-    return { deducted: true, insufficient: [], noLines: true };
-  }
-
   // Check every variant first while holding UPDLOCK on each row. Lines are
   // ordered by variantid so concurrent orders lock rows in the same order.
-  const insufficient = [];
+  const insufficient = lines.length ? [] : [{ reason: "Missing order items" }];
   for (const line of lines) {
     const stockResult = await new sql.Request(transaction)
       .input("variantid", sql.VarChar(sql.MAX), String(line.variantid))
       .query(`
-        SELECT stockquantity
+        SELECT stockquantity, isactive
         FROM dbo.tbl_productvariants WITH (UPDLOCK, ROWLOCK)
         WHERE variantid = @variantid;
       `);
@@ -225,7 +218,7 @@ async function deductOrderStock(transaction, orderId) {
     const available = Number(variant?.stockquantity ?? 0);
     const requested = Number(line.quantity || 0);
 
-    if (!variant || available < requested) {
+    if (!variant || Number(variant.isactive) !== 1 || !Number.isFinite(available) || available < requested) {
       insufficient.push({
         variantid: String(line.variantid),
         requested,
@@ -720,7 +713,13 @@ router.post("/dailymilk-deposit/create-order", async (req, res, next) => {
     if (!profile || ["userid", "name", "dob", "address", "mobile"].some((key) => !String(profile[key] || "").trim())) {
       return res.status(400).json({ message: "Daily Milk registration details are incomplete." });
     }
-    await poolConnect;
+    const assignment = await checkAssignment(req.auth, profile.userid);
+    if (assignment.forbidden) {
+      return res.status(403).json({ message: "Sign in with the account being registered." });
+    }
+    if (!assignment.assigned) {
+      return res.status(409).json({ message: "A delivery partner must be assigned before paying the deposit." });
+    }
     const existing = await pool.request()
       .input("userid", sql.NVarChar(sql.MAX), String(profile.userid))
       .query("SELECT TOP 1 transid FROM dbo.tbl_dailymilkregistration WHERE userid=@userid AND status=1;");
@@ -828,6 +827,23 @@ router.post("/create-order", async (req, res, next) => {
       return res.status(409).json({ message: "This order is already paid." });
     }
 
+    if (Number(order.ordercancelled) === 1 || /cancel|reject|refund/i.test(order.orderstatus || '')) {
+      return res.status(409).json({ message: "This order is no longer payable." });
+    }
+    if (orderType === "GROCERY") {
+      const checked = await checkGrocery(pool, sql, order.orderdata, order);
+      if (checked.error) return res.status(409).json({ message: checked.error });
+    } else {
+      const result = await pool.request().input("orderid", sql.VarChar, orderId).query(`
+        SELECT t.slottime, DATEDIFF(day, DATEADD(MINUTE, 330, GETUTCDATE()), o.deliverydate) AS dayOffset
+        FROM dbo.tbl_dk_orders o JOIN dbo.tbl_dk_timeslots t
+          ON t.slotid = o.slotid AND t.kitchenid = o.kitchenid AND t.mealtypeid = o.mealtypeid
+        WHERE o.orderid = @orderid AND t.isactive = 1;`);
+      const slot = result.recordset[0];
+      if (!slot || !slotOpen(slot.slottime, slot.dayOffset)) {
+        return res.status(409).json({ message: "This delivery slot is no longer available. Choose another time." });
+      }
+    }
     const amount = computeAmountPaise(orderType, order);
     if (order.razorpay_order_id) {
       return res.json({
@@ -957,11 +973,11 @@ router.post("/verify", async (req, res, next) => {
     const warning =
       paymentResult.stock &&
       !paymentResult.stock.deducted &&
-      paymentResult.stock.insufficient?.length
+      (paymentResult.stock.insufficient?.length || paymentResult.stock.flaggedForRefund || paymentResult.stock.cancelled)
         ? {
             code: "STOCK_ISSUE",
             message:
-              "Payment received, but one or more items are out of stock. Our team will contact you about a refund.",
+              "Payment received, but the order cannot be fulfilled. Please contact support about a refund.",
             items: paymentResult.stock.insufficient,
           }
         : null;
