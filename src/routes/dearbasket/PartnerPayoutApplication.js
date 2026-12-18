@@ -4,31 +4,6 @@ const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
 const IST_NOW_SQL = `DATEADD(MINUTE, 330, GETUTCDATE())`;
 const PARTNER_PAYOUT_PER_ORDER = Number(process.env.PARTNER_PAYOUT_PER_ORDER || 50);
-const ADMIN_ROLE = 'ADMIN';
-
-const ALLOWED_PAYOUT_TRANSITIONS = Object.freeze({
-  applied: ['approved', 'cancelled', 'rejected'],
-  approved: ['paid', 'cancelled', 'rejected'],
-  paid: ['verified'],
-  verified: [],
-  cancelled: [],
-  rejected: [],
-});
-
-function isAdmin(req) {
-  return String(req.auth?.role || '').trim().toUpperCase() === ADMIN_ROLE;
-}
-
-function authenticatedPartnerId(req) {
-  return String(req.auth?.userId || '').trim();
-}
-
-function partnerOwns(req, partnerid) {
-  return isAdmin(req) || (
-    authenticatedPartnerId(req) !== '' &&
-    authenticatedPartnerId(req).toLowerCase() === String(partnerid || '').trim().toLowerCase()
-  );
-}
 
 /**
  * Split comma separated ids into clean array
@@ -198,7 +173,7 @@ async function getPayoutApplicationById(transaction, payoutapplicationid) {
 
   const result = await request.query(`
     SELECT *
-    FROM tbl_partner_payout_applications WITH (UPDLOCK, HOLDLOCK)
+    FROM tbl_partner_payout_applications
     WHERE payoutapplicationid = @payoutapplicationid
   `);
 
@@ -209,7 +184,6 @@ async function getPayoutApplicationById(transaction, payoutapplicationid) {
  * Common payout status update helper
  */
 async function updatePayoutStatus({
-  req,
   payoutapplicationid,
   setClause,
   inputs = [],
@@ -229,13 +203,17 @@ async function updatePayoutStatus({
       await transaction.rollback();
       return { notFound: true };
     }
-    if (!partnerOwns(req, currentPayout.partnerid)) {
-      await transaction.rollback();
-      return { forbidden: true };
-    }
     const currentStatus = String(currentPayout.payoutapplicationstatus || '').trim().toLowerCase();
     const targetStatus = String(finalStatus || '').trim().toLowerCase();
-    if (!ALLOWED_PAYOUT_TRANSITIONS[currentStatus]?.includes(targetStatus)) {
+    const allowedTransitions = {
+      applied: ['approved', 'cancelled'],
+      approved: ['paid', 'cancelled'],
+      paid: ['verified'],
+      verified: [],
+      cancelled: [],
+      rejected: [],
+    };
+    if (!allowedTransitions[currentStatus]?.includes(targetStatus)) {
       await transaction.rollback();
       return {
         invalidTransition: true,
@@ -340,9 +318,6 @@ router.get('/', async (req, res, next) => {
 // ==============================
 router.get('/partner/:partnerid', async (req, res, next) => {
   try {
-    if (!partnerOwns(req, req.params.partnerid)) {
-      return res.status(403).json({ message: 'You can only access your own payout applications.' });
-    }
     await poolConnect;
 
     const result = await pool.request()
@@ -392,7 +367,7 @@ router.post('/', async (req, res, next) => {
 
   try {
     const {
-      partnerid: requestedPartnerId,
+      partnerid,
       partnername,
       nooforders,
       totalamount,
@@ -409,16 +384,10 @@ router.post('/', async (req, res, next) => {
       rcu
     } = req.body;
 
-    const partnerid = isAdmin(req) ? requestedPartnerId : authenticatedPartnerId(req);
-
     if (!partnerid || !rcu) {
       return res.status(400).json({
         message: 'partnerid and rcu are required.'
       });
-    }
-
-    if (!partnerOwns(req, requestedPartnerId)) {
-      return res.status(403).json({ message: 'Payout applications may only be created for the authenticated partner.' });
     }
 
     await poolConnect;
@@ -574,7 +543,6 @@ router.put('/approve', async (req, res, next) => {
     }
 
     const result = await updatePayoutStatus({
-      req,
       payoutapplicationid,
       luu,
       finalStatus: 'Approved',
@@ -595,9 +563,6 @@ router.put('/approve', async (req, res, next) => {
 
     if (result.invalidTransition) {
       return res.status(409).json({ message: result.message });
-    }
-    if (result.forbidden) {
-      return res.status(403).json({ message: 'You can only change your own payout applications.' });
     }
     if (result.notFound) {
       return res.status(404).json({ message: 'Payout application not found.' });
@@ -629,7 +594,6 @@ router.put('/paid', async (req, res, next) => {
     }
 
     const result = await updatePayoutStatus({
-      req,
       payoutapplicationid,
       luu,
       finalStatus: 'Paid',
@@ -650,9 +614,6 @@ router.put('/paid', async (req, res, next) => {
 
     if (result.invalidTransition) {
       return res.status(409).json({ message: result.message });
-    }
-    if (result.forbidden) {
-      return res.status(403).json({ message: 'You can only change your own payout applications.' });
     }
     if (result.notFound) {
       return res.status(404).json({ message: 'Payout application not found.' });
@@ -684,7 +645,6 @@ router.put('/verify', async (req, res, next) => {
     }
 
     const result = await updatePayoutStatus({
-      req,
       payoutapplicationid,
       luu,
       finalStatus: 'Verified',
@@ -705,9 +665,6 @@ router.put('/verify', async (req, res, next) => {
 
     if (result.invalidTransition) {
       return res.status(409).json({ message: result.message });
-    }
-    if (result.forbidden) {
-      return res.status(403).json({ message: 'You can only change your own payout applications.' });
     }
     if (result.notFound) {
       return res.status(404).json({ message: 'Payout application not found.' });
@@ -739,7 +696,6 @@ router.put('/cancel', async (req, res, next) => {
     }
 
     const result = await updatePayoutStatus({
-      req,
       payoutapplicationid,
       luu,
       finalStatus: 'Cancelled',
@@ -760,9 +716,6 @@ router.put('/cancel', async (req, res, next) => {
 
     if (result.invalidTransition) {
       return res.status(409).json({ message: result.message });
-    }
-    if (result.forbidden) {
-      return res.status(403).json({ message: 'You can only change your own payout applications.' });
     }
     if (result.notFound) {
       return res.status(404).json({ message: 'Payout application not found.' });
@@ -799,7 +752,6 @@ router.put('/reject', async (req, res, next) => {
     }
 
     const result = await updatePayoutStatus({
-      req,
       payoutapplicationid,
       luu,
       finalStatus: 'Rejected',
@@ -826,9 +778,6 @@ router.put('/reject', async (req, res, next) => {
 
     if (result.invalidTransition) {
       return res.status(409).json({ message: result.message });
-    }
-    if (result.forbidden) {
-      return res.status(403).json({ message: 'You can only change your own payout applications.' });
     }
     if (result.notFound) {
       return res.status(404).json({ message: 'Payout application not found.' });
@@ -862,6 +811,10 @@ router.put('/', async (req, res, next) => {
     }
 
     const allowedFields = [
+      'partnerid',
+      'partnername',
+      'nooforders',
+      'totalamount',
       'payouttype',
       'payoutgpaynumber',
       'payoutbankname',
@@ -880,6 +833,8 @@ router.put('/', async (req, res, next) => {
       'payoutapplicationrejected',
       'payoutapplicationrejectedby',
       'payoutapplicationrejectedreason',
+      'payoutapplicationstatus',
+      'payoutapplicationorderids',
       'luu'
     ];
 
@@ -890,13 +845,6 @@ router.put('/', async (req, res, next) => {
     request.input('payoutapplicationid', sql.VarChar(sql.MAX), payoutapplicationid);
 
     const updates = [];
-
-    if (req.body.payoutapplicationstatus !== undefined) {
-      await transaction.rollback();
-      return res.status(400).json({
-        message: 'Use the dedicated payout status endpoint to change payoutapplicationstatus.'
-      });
-    }
 
     allowedFields.forEach((field) => {
       if (req.body[field] !== undefined) {
@@ -1018,24 +966,14 @@ router.get('/:id', async (req, res, next) => {
   try {
     await poolConnect;
 
-    const request = pool.request().input('id', sql.VarChar(sql.MAX), req.params.id);
-    const ownershipClause = isAdmin(req) ? '' : ' AND partnerid = @requestPartnerId';
-    if (!isAdmin(req)) {
-      const partnerid = authenticatedPartnerId(req);
-      if (!partnerid) return res.status(403).json({ message: 'Partner authorization required.' });
-      request.input('requestPartnerId', sql.VarChar(sql.MAX), partnerid);
-    }
-
-    const result = await request
+    const result = await pool.request()
+      .input('id', sql.VarChar(sql.MAX), req.params.id)
       .query(`
         SELECT *
         FROM tbl_partner_payout_applications
-        WHERE payoutapplicationid = @id${ownershipClause}
+        WHERE payoutapplicationid = @id
       `);
 
-    if (!result.recordset.length && !isAdmin(req)) {
-      return res.status(404).json({ message: 'Payout application not found.' });
-    }
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);

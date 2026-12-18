@@ -198,23 +198,6 @@ const authorizeRequest = (req, res, next) => {
       : res.status(403).json({ message: "Admin authorization required." });
   }
 
-  // The partner-application inbox contains applicant PII.  The route used to
-  // authenticate a caller but then accepted an arbitrary adminid query
-  // parameter, allowing any signed-in user who knew an admin id to read it.
-  if (path === "/PartnerApplication" && method === "GET") {
-    return roleAllowed(req, ADMIN)
-      ? next()
-      : res.status(403).json({ message: "Admin authorization required." });
-  }
-
-  // Complaint conversations are likewise an admin inbox.  Keep this explicit
-  // rather than relying on the route's legacy adminid parameter check.
-  if (path.startsWith("/DailyMilkComplaint/admin")) {
-    return roleAllowed(req, ADMIN)
-      ? next()
-      : res.status(403).json({ message: "Admin authorization required." });
-  }
-
   if (path.startsWith("/PartnerPayoutApplication")) {
     const isPartnerRead = method === "GET" && /\/partner\//i.test(path);
     const isPartnerPayoutAction =

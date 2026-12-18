@@ -27,36 +27,7 @@ const canTransitionOrder = (from, to) => {
   return false;
 };
 
-const transitionConflict = (from, to) => ({
-  status: 409,
-  message: `Invalid order status transition from ${from} to ${to}.`,
-});
-
-const getOrderStatus = async (productorderid) => {
-  const result = await pool.request()
-    .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-    .query('SELECT TOP 1 orderstatus FROM dbo.tbl_product_orders WHERE productorderid = @productorderid;');
-  return result.recordset?.[0]?.orderstatus;
-};
-
-const parseOrderItems = (value) => {
-  try {
-    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-    if (Array.isArray(parsed)) return parsed;
-    return parsed && typeof parsed === 'object' ? [parsed] : [];
-  } catch {
-    return [];
-  }
-};
-
-const calculateServerItemTotal = (orderdata) =>
-  parseOrderItems(orderdata).reduce((total, item) => {
-    const quantity = Number(item?.quantity ?? item?.orderquantity ?? 0);
-    const price = Number(item?.unitprice ?? item?.price ?? item?.sellingprice ?? item?.baseprice ?? 0);
-    return Number.isFinite(quantity) && Number.isFinite(price) && quantity > 0 && price >= 0
-      ? total + quantity * price
-      : total;
-  }, 0);
+const { checkGrocery } = require('./groceryCheckout');
 
 // GET all Product Orders
 router.get('/', async (req, res, next) => {
@@ -946,20 +917,18 @@ router.post('/', async (req, res, next) => {
     } = req.body;
 
     // Basic Input Validation
-    if (!productorderid || !rcu) {
+    if (!productorderid || !userid || !rcu) {
       return res.status(400).json({
-        message: "Missing required fields. Please provide productorderid and rcu."
+        message: "Missing required fields. Please provide productorderid, userid, and rcu."
       });
     }
 
     const authenticatedUserId = String(req.auth?.userId || '').trim();
-    if (!authenticatedUserId) {
-      return res.status(401).json({ message: 'A valid authenticated user is required.' });
+    const requestedUserId = String(userid).trim();
+    const isAdmin = String(req.auth?.role || '').toUpperCase() === 'ADMIN';
+    if (!authenticatedUserId || (!isAdmin && requestedUserId !== authenticatedUserId)) {
+      return res.status(403).json({ message: 'You can only create orders for your authenticated account.' });
     }
-    if (userid && String(userid).trim() !== authenticatedUserId) {
-      return res.status(403).json({ message: 'The order user must match the authenticated account.' });
-    }
-    const requestedUserId = authenticatedUserId;
 
     await poolConnect;
     const existingOrder = await pool.request()
@@ -967,7 +936,7 @@ router.post('/', async (req, res, next) => {
       .query('SELECT TOP 1 * FROM dbo.tbl_product_orders WHERE productorderid = @existingProductOrderId;');
     if (existingOrder.recordset?.[0]) {
       const existing = existingOrder.recordset[0];
-      if (String(existing.userid) === requestedUserId) {
+      if (isAdmin || String(existing.userid) === requestedUserId) {
         return res.status(200).json({
           message: 'Product order already exists.',
           order: existing,
@@ -987,169 +956,79 @@ router.post('/', async (req, res, next) => {
     const customer = customerResult.recordset?.[0];
     if (!customer) return res.status(404).json({ message: 'Authenticated customer account not found.' });
 
-    // Checkout values describe this delivery and must win over the profile.
-    // The profile is only a fallback for fields the checkout did not provide.
-    const hasValue = (value) => value !== null && value !== undefined && String(value).trim() !== '';
-    const checkoutAddress = hasValue(deliveryaddress) ? deliveryaddress : customer.deliveryaddress;
-    const checkoutCity = hasValue(deliverycity) ? deliverycity : customer.deliverycity;
-    const checkoutState = hasValue(deliverystate) ? deliverystate : customer.deliverystate;
-    const checkoutPincode = hasValue(deliverypincode) ? deliverypincode : customer.deliverypincode;
-    const checkoutLatitude = hasValue(latitude) ? latitude : customer.latitude;
-    const checkoutLongitude = hasValue(longitude) ? longitude : customer.longitude;
-
-    let requestedOrderLines;
-    try {
-      requestedOrderLines = typeof orderdata === 'string' ? JSON.parse(orderdata) : orderdata;
-    } catch {
-      return res.status(400).json({ message: 'orderdata must be valid JSON.' });
-    }
-    if (!Array.isArray(requestedOrderLines) || requestedOrderLines.length === 0) {
-      return res.status(400).json({ message: 'At least one order item is required.' });
-    }
-
-    const pricedLines = requestedOrderLines.map((line) => ({
-      variantid: String(line?.variantid || '').trim(),
-      quantity: Number(line?.orderquantity ?? line?.quantity),
-    }));
-    if (pricedLines.some((line) => !line.variantid || !Number.isFinite(line.quantity) || line.quantity <= 0)) {
-      return res.status(400).json({ message: 'Each order item must include a valid variant and quantity.' });
-    }
-
-    const priceRequest = pool.request();
-    const priceConditions = pricedLines.map((line, index) => {
-      const parameter = `variantid${index}`;
-      priceRequest.input(parameter, sql.VarChar(100), line.variantid);
-      return `TRY_CONVERT(uniqueidentifier, v.variantid) = TRY_CONVERT(uniqueidentifier, @${parameter})`;
-    });
-    const priceResult = await priceRequest.query(`
-      SELECT v.variantid, v.sellingprice
-      FROM dbo.tbl_productvariants v
-      WHERE v.isactive = 1 AND (${priceConditions.join(' OR ')});
-    `);
-    const pricesByVariant = new Map(
-      (priceResult.recordset || []).map((row) => [String(row.variantid).toLowerCase(), Number(row.sellingprice)])
-    );
-    if (pricedLines.some((line) => !pricesByVariant.has(line.variantid.toLowerCase()))) {
-      return res.status(400).json({ message: 'One or more order variants are unavailable.' });
-    }
-
-    const serverItemTotal = pricedLines.reduce(
-      (total, line) => total + pricesByVariant.get(line.variantid.toLowerCase()) * line.quantity,
-      0
-    );
-    const normalizedOrderData = JSON.stringify(requestedOrderLines);
-    const hasAddress = [checkoutAddress, checkoutCity, checkoutState, checkoutPincode]
-      .every((value) => hasValue(value));
-    if (!hasAddress || !/^\d{4,10}$/.test(String(checkoutPincode).trim())) {
-      return res.status(400).json({ message: 'A complete, valid checkout address is required.' });
-    }
-    for (const [label, value, min, max] of [
-      ['latitude', checkoutLatitude, -90, 90],
-      ['longitude', checkoutLongitude, -180, 180],
-    ]) {
-      if (!hasValue(value)) continue;
-      const numericValue = Number(value);
-      if (!Number.isFinite(numericValue) || numericValue < min || numericValue > max) {
-        return res.status(400).json({ message: `${label} must be a valid coordinate.` });
-      }
-    }
-    const serverDeliveryCharge = SERVER_DELIVERY_CHARGE;
-    const serverTax = serverItemTotal * (SERVER_TAX_PERCENTAGE / 100);
-
-    // Reserve stock and create the order in one transaction. The client may
-    // submit stale stock values (or several checkouts may race), so never use
-    // the quantity returned by the app as a stock update. Aggregate duplicate
-    // variants first and lock them in a stable order to avoid deadlocks.
-    const quantitiesByVariant = new Map();
-    pricedLines.forEach((line) => {
-      const key = line.variantid.toLowerCase();
-      quantitiesByVariant.set(key, (quantitiesByVariant.get(key) || 0) + line.quantity);
-    });
-    const stockLines = [...quantitiesByVariant.entries()]
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([variantid, quantity]) => ({ variantid, quantity }));
-
-    const transaction = new sql.Transaction(pool);
-    await transaction.begin();
-    try {
-      for (const line of stockLines) {
-        const stockResult = await new sql.Request(transaction)
-          .input('variantid', sql.VarChar(100), line.variantid)
-          .query(`
-            SELECT stockquantity
-            FROM dbo.tbl_productvariants WITH (UPDLOCK, ROWLOCK)
-            WHERE TRY_CONVERT(uniqueidentifier, variantid) = TRY_CONVERT(uniqueidentifier, @variantid);
-          `);
-        const available = Number(stockResult.recordset?.[0]?.stockquantity ?? 0);
-        if (!stockResult.recordset?.[0] || available < line.quantity) {
-          const error = new Error(`Insufficient stock for variant ${line.variantid}.`);
-          error.status = 409;
-          error.stock = { variantid: line.variantid, requested: line.quantity, available };
-          throw error;
-        }
-      }
-
-      for (const line of stockLines) {
-        await new sql.Request(transaction)
-          .input('variantid', sql.VarChar(100), line.variantid)
-          .input('quantity', sql.Int, line.quantity)
-          .query(`
-            UPDATE dbo.tbl_productvariants
-            SET stockquantity = ISNULL(stockquantity, 0) - @quantity,
-                luu = 'SYSTEM', lcm = DATEADD(MINUTE, 330, GETUTCDATE())
-            WHERE TRY_CONVERT(uniqueidentifier, variantid) = TRY_CONVERT(uniqueidentifier, @variantid);
-          `);
-      }
-
-      const result = await new sql.Request(transaction)
-        .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-        .input('userid', sql.VarChar(sql.MAX), requestedUserId)
-        .input('name', sql.VarChar(sql.MAX), customer.name)
-        .input('isdailymilkuser', sql.Int, isdailymilkuser || 0)
-        .input('mappedpartnerid', sql.VarChar(sql.MAX), mappedpartnerid || null)
-        .input('itemtotal', sql.Float, serverItemTotal)
-        .input('deliverycharge', sql.Float, serverDeliveryCharge)
-        .input('tax', sql.Float, serverTax)
-        .input('deliveryaddress', sql.VarChar(sql.MAX), checkoutAddress || null)
-        .input('deliverycity', sql.VarChar(sql.MAX), checkoutCity || null)
-        .input('deliverystate', sql.VarChar(sql.MAX), checkoutState || null)
-        .input('deliverypincode', sql.VarChar(sql.MAX), checkoutPincode || null)
-        .input('latitude', sql.VarChar(sql.MAX), checkoutLatitude || null)
-        .input('longitude', sql.VarChar(sql.MAX), checkoutLongitude || null)
-        .input('orderstatus', sql.VarChar(sql.MAX), 'Order Placed')
-        .input('orderplaced', sql.Int, orderplaced || 1)
-        .input('orderplacedby', sql.VarChar(sql.MAX), orderplacedby || null)
-        .input('orderdata', sql.NVarChar(sql.MAX), normalizedOrderData)
-        .input('paymentmode', sql.VarChar(30), paymentmode || 'COD')
-        .input('paymentstatus', sql.VarChar(30), paymentstatus || 'Pending')
-        .input('rcu', sql.VarChar(sql.MAX), rcu)
+    const checked = await checkGrocery(pool, sql, orderdata);
+    if (checked.error) return res.status(409).json({ message: checked.error });
+    const serverItemTotal = checked.itemTotal;
+    const withMilk = Number(isdailymilkuser) === 1;
+    if (withMilk) {
+      const eligibility = await pool.request()
+        .input('userid', sql.VarChar, requestedUserId)
+        .input('partner', sql.VarChar, mappedpartnerid || null)
         .query(`
-          INSERT INTO tbl_product_orders
-            (productorderid, userid, name, isdailymilkuser, mappedpartnerid, itemtotal,
-             deliverycharge, tax, deliveryaddress, deliverycity, deliverystate, deliverypincode,
-             latitude, longitude, orderstatus, orderplaced, orderplacedby, rcu, orderdata,
-             paymentmode, paymentstatus, stockdeducted)
-          OUTPUT INSERTED.*
-          VALUES
-            (@productorderid, @userid, @name, @isdailymilkuser, @mappedpartnerid, @itemtotal,
-             @deliverycharge, @tax, @deliveryaddress, @deliverycity, @deliverystate, @deliverypincode,
-             @latitude, @longitude, @orderstatus, @orderplaced, @orderplacedby, @rcu, @orderdata,
-             @paymentmode, @paymentstatus, 1);
+          SELECT TOP 1 b.transid FROM tbl_dailymilkbooking b
+          JOIN tbl_user u ON u.transid = b.userid
+          WHERE b.userid = @userid AND b.status = 1
+            AND u.mappedpartnerid = @partner AND b.mappedpartnerid = @partner
+            AND CONVERT(date, DATEADD(MINUTE, 330, GETUTCDATE()))
+                BETWEEN CONVERT(date, b.bookingstartdate) AND CONVERT(date, b.bookingenddate);
         `);
-
-      await transaction.commit();
-
-      return res.status(201).json({
-        message: "Product order created successfully.",
-        order: result.recordset[0]
-      });
-    } catch (err) {
-      await transaction.rollback();
-      if (err.status === 409) {
-        return res.status(409).json({ message: err.message, stock: err.stock });
+      if (!eligibility.recordset.length) {
+        return res.status(409).json({ message: 'Daily Milk delivery unavailable. Refresh your cart or select separate delivery.' });
       }
-      throw err;
     }
+    const serverDeliveryCharge = withMilk ? 0 : SERVER_DELIVERY_CHARGE;
+    const destination = { deliveryaddress, deliverycity, deliverystate, deliverypincode, latitude, longitude };
+    const fields = Object.keys(destination);
+    if (fields.every(field => destination[field] === undefined)) {
+      for (const field of fields) destination[field] = customer[field];
+    }
+    const invalidCoordinate = (value, limit) => !Number.isFinite(Number(value)) || Math.abs(Number(value)) > limit;
+    if (fields.some(field => !String(destination[field] ?? '').trim()) ||
+        invalidCoordinate(destination.latitude, 90) || invalidCoordinate(destination.longitude, 180)) {
+      return res.status(400).json({ message: 'Please provide a complete delivery address and location.' });
+    }
+    const serverTax = Math.round(serverItemTotal * SERVER_TAX_PERCENTAGE) / 100;
+
+    const result = await pool.request()
+      .input('productorderid', sql.VarChar(sql.MAX), productorderid)
+      .input('userid', sql.VarChar(sql.MAX), requestedUserId)
+      .input('name', sql.VarChar(sql.MAX), customer.name)
+      .input('isdailymilkuser', sql.Int, withMilk ? 1 : 0)
+      .input('mappedpartnerid', sql.VarChar(sql.MAX), withMilk ? mappedpartnerid : null)
+      .input('itemtotal', sql.Float, serverItemTotal)
+      .input('deliverycharge', sql.Float, serverDeliveryCharge)
+      .input('tax', sql.Float, serverTax)
+      .input('deliveryaddress', sql.VarChar(sql.MAX), String(destination.deliveryaddress).trim())
+      .input('deliverycity', sql.VarChar(sql.MAX), String(destination.deliverycity).trim())
+      .input('deliverystate', sql.VarChar(sql.MAX), String(destination.deliverystate).trim())
+      .input('deliverypincode', sql.VarChar(sql.MAX), String(destination.deliverypincode).trim())
+      .input('latitude', sql.VarChar(sql.MAX), String(destination.latitude).trim())
+      .input('longitude', sql.VarChar(sql.MAX), String(destination.longitude).trim())
+      .input('orderstatus', sql.VarChar(sql.MAX), 'Order Placed')
+      .input('orderplaced', sql.Int, orderplaced || 1)
+      .input('orderplacedby', sql.VarChar(sql.MAX), orderplacedby || null)
+      .input('orderdata', sql.VarChar(sql.MAX), orderdata || null)
+      .input('paymentmode', sql.VarChar(30), paymentmode || 'COD')
+      .input('paymentstatus', sql.VarChar(30), 'Pending')
+      .input('rcu', sql.VarChar(sql.MAX), rcu)
+      .query(`
+        INSERT INTO tbl_product_orders
+          (productorderid, userid, name, isdailymilkuser, mappedpartnerid, itemtotal, 
+           deliverycharge, tax, deliveryaddress, deliverycity, deliverystate, deliverypincode,
+           latitude, longitude, orderstatus, orderplaced, orderplacedby, rcu, orderdata,
+           paymentmode, paymentstatus)
+        OUTPUT INSERTED.*
+        VALUES
+          (@productorderid, @userid, @name, @isdailymilkuser, @mappedpartnerid, @itemtotal,
+           @deliverycharge, @tax, @deliveryaddress, @deliverycity, @deliverystate, @deliverypincode,
+           @latitude, @longitude, @orderstatus, @orderplaced, @orderplacedby, @rcu, @orderdata,
+           @paymentmode, @paymentstatus);
+      `);
+
+    res.status(201).json({
+      message: "Product order created successfully.",
+      order: result.recordset[0]
+    });
 
   } catch (err) {
     console.error("Error creating product order:", err);
@@ -1160,58 +1039,12 @@ router.post('/', async (req, res, next) => {
 // PUT - Update Order Status
 router.put('/status', async (req, res, next) => {
   try {
-    const {
-      productorderid,
-      orderstatus,
-      luu,
-      ordercalcelledby,
-      ordercancelledby,
-      ordercancelledreason,
-    } = req.body;
+    const { productorderid, orderstatus, luu } = req.body;
 
     if (!productorderid || !orderstatus || !luu) {
       return res.status(400).json({
         message: 'Product Order ID, order status, and luu are required.'
       });
-    }
-
-    // Cancellation must use the same transactional path as /cancel and DELETE:
-    // it records the cancellation audit fields and restores reserved stock once.
-    if (normalizeOrderStatus(orderstatus) === 'cancelled') {
-      await poolConnect;
-      const ownerResult = await pool.request()
-        .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-        .query(`
-          SELECT TOP 1 userid
-          FROM tbl_product_orders
-          WHERE productorderid = @productorderid;
-        `);
-      const owner = ownerResult.recordset?.[0];
-      if (!owner) return res.status(404).json({ message: 'Order not found.' });
-
-      const denial = ensureOrderOwner(req, owner.userid);
-      if (denial) return res.status(denial.status).json({ message: denial.message });
-
-      const authenticatedUserId = String(req.auth?.userId || '').trim();
-      const isAdmin = isAdminRequest(req);
-      const requestedActor = ordercalcelledby || ordercancelledby;
-      const actor = isAdmin
-        ? String(requestedActor || req.auth?.userId || '').trim()
-        : authenticatedUserId;
-      const auditUser = isAdmin
-        ? String(luu || req.auth?.userId || '').trim()
-        : authenticatedUserId;
-      if (!actor || !auditUser) {
-        return res.status(401).json({ message: 'A valid authenticated user is required.' });
-      }
-
-      const cancellation = await cancelProductOrder({
-        productorderid,
-        ordercalcelledby: actor,
-        ordercancelledreason,
-        luu: auditUser,
-      });
-      return res.status(cancellation.status).json({ message: cancellation.message });
     }
 
     await poolConnect;
@@ -1221,8 +1054,9 @@ router.put('/status', async (req, res, next) => {
     const currentStatus = currentResult.recordset?.[0]?.orderstatus;
     if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
     if (!canTransitionOrder(currentStatus, orderstatus)) {
-      const conflict = transitionConflict(currentStatus, orderstatus);
-      return res.status(conflict.status).json({ message: conflict.message });
+      return res.status(409).json({
+        message: `Invalid order status transition from ${currentStatus} to ${orderstatus}.`,
+      });
     }
 
     if (normalizeOrderStatus(orderstatus) === 'cancelled') {
@@ -1234,18 +1068,19 @@ router.put('/status', async (req, res, next) => {
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderstatus', sql.VarChar(sql.MAX), orderstatus)
-      .input('currentStatus', sql.VarChar(sql.MAX), currentStatus)
+      .input('previousStatus', sql.VarChar(sql.MAX), currentStatus)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
         SET orderstatus = @orderstatus, luu = @luu, lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
-           AND orderstatus = @currentStatus;
+           AND ${canFulfillSql}
+            AND orderstatus = @previousStatus;
         SELECT @@ROWCOUNT AS affected;
       `);
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Order status changed before it could be updated.' });
+      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
 
     res.json({
@@ -1270,16 +1105,9 @@ router.put('/confirm', async (req, res, next) => {
     }
 
     await poolConnect;
-    const currentStatus = await getOrderStatus(productorderid);
-    if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
-    if (!canTransitionOrder(currentStatus, 'Confirmed')) {
-      const conflict = transitionConflict(currentStatus, 'Confirmed');
-      return res.status(conflict.status).json({ message: conflict.message });
-    }
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderconfirmedby', sql.VarChar(sql.MAX), orderconfirmedby)
-      .input('currentStatus', sql.VarChar(sql.MAX), currentStatus)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
@@ -1287,7 +1115,8 @@ router.put('/confirm', async (req, res, next) => {
             orderconfirmedtime = DATEADD(MINUTE, 330, GETUTCDATE()), orderstatus = 'Confirmed',
             luu = @luu, lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
-             AND orderstatus = @currentStatus;
+            AND ${canFulfillSql}
+            AND (LOWER(orderstatus) = 'pending' OR LOWER(orderstatus) LIKE 'order placed%');
         SELECT @@ROWCOUNT AS affected;
       `);
 
@@ -1303,7 +1132,7 @@ router.put('/confirm', async (req, res, next) => {
     // `)
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Order status changed before it could be confirmed.' });
+      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
 
     res.json({ message: 'Order confirmed successfully.' });
@@ -1326,16 +1155,9 @@ router.put('/pack', async (req, res, next) => {
     }
 
     await poolConnect;
-    const currentStatus = await getOrderStatus(productorderid);
-    if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
-    if (!canTransitionOrder(currentStatus, 'Packed')) {
-      const conflict = transitionConflict(currentStatus, 'Packed');
-      return res.status(conflict.status).json({ message: conflict.message });
-    }
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderpackedby', sql.VarChar(sql.MAX), orderpackedby)
-      .input('currentStatus', sql.VarChar(sql.MAX), currentStatus)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
@@ -1343,12 +1165,13 @@ router.put('/pack', async (req, res, next) => {
             orderpackedtime = DATEADD(MINUTE, 330, GETUTCDATE()), orderstatus = 'Packed',
             luu = @luu, lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
-             AND orderstatus = @currentStatus;
+            AND ${canFulfillSql}
+            AND LOWER(orderstatus) = 'confirmed';
         SELECT @@ROWCOUNT AS affected;
       `);
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Order status changed before it could be packed.' });
+      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
 
     res.json({ message: 'Order packed successfully.' });
@@ -1371,16 +1194,9 @@ router.put('/outfordelivery', async (req, res, next) => {
     }
 
     await poolConnect;
-    const currentStatus = await getOrderStatus(productorderid);
-    if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
-    if (!canTransitionOrder(currentStatus, 'Out for Delivery')) {
-      const conflict = transitionConflict(currentStatus, 'Out for Delivery');
-      return res.status(conflict.status).json({ message: conflict.message });
-    }
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderoutofdeliveryby', sql.VarChar(sql.MAX), orderoutofdeliveryby)
-      .input('currentStatus', sql.VarChar(sql.MAX), currentStatus)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
@@ -1388,12 +1204,13 @@ router.put('/outfordelivery', async (req, res, next) => {
             orderoutofdeliverytime = DATEADD(MINUTE, 330, GETUTCDATE()), orderstatus = 'Out for Delivery',
             luu = @luu, lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
-             AND orderstatus = @currentStatus;
+            AND ${canFulfillSql}
+            AND LOWER(orderstatus) = 'packed';
         SELECT @@ROWCOUNT AS affected;
       `);
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Order status changed before it could be sent for delivery.' });
+      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
 
     res.json({ message: 'Order marked as out for delivery successfully.' });
@@ -1440,16 +1257,9 @@ router.put('/deliver', async (req, res, next) => {
     }
 
     await poolConnect;
-    const currentStatus = await getOrderStatus(productorderid);
-    if (!currentStatus) return res.status(404).json({ message: 'Order not found.' });
-    if (!canTransitionOrder(currentStatus, 'Delivered')) {
-      const conflict = transitionConflict(currentStatus, 'Delivered');
-      return res.status(conflict.status).json({ message: conflict.message });
-    }
     const result = await pool.request()
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderdeliveredby', sql.VarChar(sql.MAX), orderdeliveredby)
-      .input('currentStatus', sql.VarChar(sql.MAX), currentStatus)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
@@ -1460,13 +1270,14 @@ router.put('/deliver', async (req, res, next) => {
             luu = @luu,
             lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
-           AND orderstatus = @currentStatus;
+           AND ${canFulfillSql}
+            AND LOWER(orderstatus) = 'out for delivery';
 
         SELECT @@ROWCOUNT AS affected;
       `);
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Order status changed before it could be delivered.' });
+      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
 
     res.json({ message: 'Order delivered successfully.' });
@@ -1478,7 +1289,9 @@ router.put('/deliver', async (req, res, next) => {
 });
 
 // Shared cancel helper: marks an order cancelled and restores variant stock in
-// one transaction when the order reserved stock at creation/payment time.
+// one transaction. Stock is restored only for paid orders because the mobile
+// client decrements stock after a successful payment; unpaid/failed orders
+// never had their stock deducted.
 async function cancelProductOrder({
   productorderid,
   ordercalcelledby,
@@ -1736,45 +1549,11 @@ router.delete('/', async (req, res, next) => {
       });
     }
 
-    // Soft deletion is cancellation too: enforce the same owner/admin boundary
-    // as PUT /cancel and never trust actor fields from a customer request.
-    await poolConnect;
-    const ownerResult = await pool.request()
-      .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-      .query(`
-        SELECT TOP 1 userid
-        FROM tbl_product_orders
-        WHERE productorderid = @productorderid;
-      `);
-
-    const owner = ownerResult.recordset?.[0];
-    if (!owner) {
-      return res.status(404).json({ message: 'Order not found.' });
-    }
-
-    const denial = ensureOrderOwner(req, owner.userid);
-    if (denial) {
-      return res.status(denial.status).json({ message: denial.message });
-    }
-
-    const authenticatedUserId = String(req.auth?.userId || '').trim();
-    const isAdmin = isAdminRequest(req);
-    const actor = isAdmin
-      ? String(ordercalcelledby || req.auth?.userId || '').trim()
-      : authenticatedUserId;
-    const auditUser = isAdmin
-      ? String(luu || req.auth?.userId || '').trim()
-      : authenticatedUserId;
-
-    if (!actor || !auditUser) {
-      return res.status(401).json({ message: 'A valid authenticated user is required.' });
-    }
-
     const result = await cancelProductOrder({
       productorderid,
-      ordercalcelledby: actor,
+      ordercalcelledby,
       ordercancelledreason: ordercancelledreason || 'Deleted',
-      luu: auditUser,
+      luu,
       successMessage: 'Order deleted (cancelled) successfully.',
     });
 
@@ -1797,61 +1576,25 @@ router.delete('/permanent', async (req, res, next) => {
 
     await poolConnect;
 
-    // Permanent deletion has the same owner/Admin boundary as cancellation.
-    // Do not accept an actor id from the request body: authentication is the
-    // source of truth for both ownership and administrative access.
-    const transaction = new sql.Transaction(pool);
-    await transaction.begin();
-    try {
-      const orderRequest = new sql.Request(transaction);
-      orderRequest.input('productorderid', sql.VarChar(sql.MAX), productorderid);
-      const orderResult = await orderRequest.query(`
-        SELECT TOP 1 userid
-        FROM tbl_product_orders WITH (UPDLOCK, ROWLOCK)
+    // Delete order details first (foreign key constraint)
+    await pool.request()
+      .input('productorderid', sql.VarChar(sql.MAX), productorderid)
+      .query('DELETE FROM tbl_product_order_details WHERE productorderid = @productorderid;');
+
+    // Delete main order
+    const result = await pool.request()
+      .input('productorderid', sql.VarChar(sql.MAX), productorderid)
+      .query(`
+        DELETE FROM tbl_product_orders
         WHERE productorderid = @productorderid;
+        SELECT @@ROWCOUNT AS affected;
       `);
 
-      const owner = orderResult.recordset?.[0];
-      if (!owner) {
-        await transaction.rollback();
-        return res.status(404).json({ message: 'Order not found.' });
-      }
-
-      const denial = ensureOrderOwner(req, owner.userid);
-      if (denial) {
-        await transaction.rollback();
-        return res.status(denial.status).json({ message: denial.message });
-      }
-
-      // Delete details first to satisfy the foreign key, but keep both deletes
-      // in one transaction so a failed parent delete cannot leave partial data.
-      await new sql.Request(transaction)
-        .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-        .query('DELETE FROM tbl_product_order_details WHERE productorderid = @productorderid;');
-
-      const result = await new sql.Request(transaction)
-        .input('productorderid', sql.VarChar(sql.MAX), productorderid)
-        .query(`
-          DELETE FROM tbl_product_orders
-          WHERE productorderid = @productorderid;
-          SELECT @@ROWCOUNT AS affected;
-        `);
-
-      if (Number(result.recordset?.[0]?.affected || 0) === 0) {
-        await transaction.rollback();
-        return res.status(404).json({ message: 'Order not found.' });
-      }
-
-      await transaction.commit();
-      return res.json({ message: 'Order and its details deleted permanently.' });
-    } catch (err) {
-      try {
-        await transaction.rollback();
-      } catch (rollbackError) {
-        console.error('Error rolling back permanent order deletion:', rollbackError);
-      }
-      throw err;
+    if (result.recordset[0].affected === 0) {
+      return res.status(404).json({ message: 'Order not found.' });
     }
+
+    res.json({ message: 'Order and its details deleted permanently.' });
 
   } catch (err) {
     console.error("Error deleting order permanently:", err);

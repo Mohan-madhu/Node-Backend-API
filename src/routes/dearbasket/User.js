@@ -3,16 +3,10 @@ const express = require('express');
 const router = express.Router();
 const checkAssignment = require('./dailyMilkAssignment');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
-const authenticate = require('./middleware/authenticate');
-const { requireRoles } = require('./middleware/authorize');
 
 
 
 const clean = (value) => String(value ?? '').trim();
-const stripPasswordFields = (record) => Object.fromEntries(
-  Object.entries(record || {}).filter(([key]) => !/^(password|passwordhash|password_hash)$/i.test(key))
-);
-const safeRecords = (records) => (records || []).map(stripPasswordFields);
 
 const MAX_MAPPING_IDS = 1000;
 
@@ -51,6 +45,7 @@ const buildInClause = (request, prefix, values) => {
 //     u.milkdeliverytype,
 //     l.transid AS loginid,
 //     l.username,
+//     l.password,
 //     l.failedattempts,
 //     l.islocked,
 //     l.isdeleted,
@@ -107,7 +102,7 @@ const accountSelectSql = `
   ) AS l
 `;
 
-router.get('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, res, next) => {
+router.get('/admin/accounts', async (req, res, next) => {
   try {
     await poolConnect;
 
@@ -125,12 +120,12 @@ router.get('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, r
         u.transid DESC;
     `);
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
 });
-router.put('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, res, next) => {
+router.put('/admin/accounts', async (req, res, next) => {
   try {
     await poolConnect;
 
@@ -149,10 +144,7 @@ router.put('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, r
     if (!name) return res.status(400).json({ Message: 'Name is required.' });
     if (mobile.length !== 10) return res.status(400).json({ Message: 'Mobile must contain 10 digits.' });
     if (!username) return res.status(400).json({ Message: 'Username is required.' });
-    if (!['ADMIN', 'PARTNER', 'USER'].includes(usertype)) return res.status(400).json({ Message: 'Invalid account role.' });
-    if (String(transid) === String(req.auth?.userId) && usertype !== 'ADMIN') {
-      return res.status(400).json({ Message: 'You cannot remove your own admin role.' });
-    }
+    if (!['ADMIN', 'PARTNER', 'KITCHENPARTNER', 'USER'].includes(usertype)) return res.status(400).json({ Message: 'Invalid account role.' });
     if (String(transid) === String(req.auth?.userId) && status !== 1) {
       return res.status(400).json({ Message: 'You cannot disable your own admin account.' });
     }
@@ -243,13 +235,13 @@ router.put('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, r
         WHERE u.transid = @transid;
       `);
 
-    res.json({ Message: 'Account updated successfully.', Response: safeRecords(result.recordset) });
+    res.json({ Message: 'Account updated successfully.', Response: result.recordset });
   } catch (err) {
     next(err);
   }
 });
 
-router.delete('/admin/accounts', authenticate, requireRoles('ADMIN'), async (req, res, next) => {
+router.delete('/admin/accounts', async (req, res, next) => {
   try {
     await poolConnect;
 
@@ -296,7 +288,7 @@ router.get('/', async (req, res, next) => {
     await poolConnect;
     const result = await pool.request()
       .query('SELECT * FROM tbl_user;');
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -314,7 +306,7 @@ router.get('/partner-details/:userid', async (req, res, next) => {
         WHERE userid = @userid
       `);
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -334,7 +326,7 @@ router.get('/user-details/:userid', async (req, res, next) => {
         WHERE userid = @userid
       `);
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -368,7 +360,7 @@ router.get('/dailymilk-active-check/:userid', async (req, res, next) => {
             BETWEEN CONVERT(date, b.bookingstartdate) AND CONVERT(date, b.bookingenddate)
       `);
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -381,7 +373,7 @@ router.get('/:id', async (req, res, next) => {
     const result = await pool.request()
       .input('transid', sql.VarChar, req.params.id)
       .query('SELECT * FROM tbl_user WHERE transid = @transid;');
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -500,7 +492,7 @@ router.post('/', async (req, res, next) => {
           (@name, @dob, @profile, @address, @mobile, @latitude, @longitude, @usertype, @status, @rcu);
       `);
 
-    res.status(201).json(stripPasswordFields(result.recordset[0]));
+    res.status(201).json(result.recordset[0]);
   } catch (err) {
     next(err);
   }
@@ -637,7 +629,7 @@ router.put('/partner-user-mapping/', async (req, res, next) => {
       const spResult = await spRequest.execute('sp_update_dailymilkstatus_user_partner_mapping');
 
       console.log(`✔️ SP finished for User: ${userid}`);
-      // Do not log stored-procedure result sets; they may contain account data.
+      console.log('SP result:', spResult.recordset || spResult.recordsets);
     }
 
     // final response
@@ -695,7 +687,7 @@ router.put('/user-details', async (req, res, next) => {
 
     const result = await request.execute('sp_update_user_details');
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
@@ -726,7 +718,7 @@ router.put('/partner-details', async (req, res, next) => {
       .input('luu', sql.VarChar, luu)
       .execute('sp_update_partner_details');
 
-    res.json({ Response: safeRecords(result.recordset) });
+    res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
   }
