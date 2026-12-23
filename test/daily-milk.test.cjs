@@ -29,11 +29,22 @@ const pending = { productorderid: 'checkout', orderdata: JSON.stringify([cartIte
   computeditemtotal: 100, deliverycharge: 20, userid: 'customer', razorpay_order_id: 'existing' };
 const approvedBookings = [];
 let inventory;
+let held = 0;
+let providerStatus;
+let cashMode = false;
+let cashDeductions = 0;
 let kitchenPaid = false;
+let recoveredBooking;
+const extraWrites = [];
 class BookingRequest {
   args = {};
   input(key, ...values) { this.args[key] = values.at(-1); return this; }
   async query(sql) {
+    if (sql.includes('AND userid = @owner')) return {recordset:this.args.owner === 'customer' ? [{}] : []};
+    if (sql.includes('SET extra =')) {
+      extraWrites.push(sql);
+      return {recordset:[{affectedRows:1}]};
+    }
     if (inventory) {
       if (sql.includes('SELECT stockdeducted')) return { recordset: [inventory.order] };
       if (sql.includes('SUM(CAST(orderquantity')) return { recordset: inventory.lines };
@@ -43,6 +54,14 @@ class BookingRequest {
       if (sql.includes('Stock Issue - Refund Pending')) inventory.order.orderstatus = 'Stock Issue - Refund Pending';
       return { recordset: [] };
     }
+    if (sql.includes('SELECT paymentmode FROM dbo.tbl_product_orders')) return { recordset: [{ paymentmode: 'COD' }] };
+    if (sql.includes('SET orderconfirmed = 1')) return { recordset: [{ affected: 1 }] };
+    if (sql.includes('SET stockquantity')) cashDeductions += this.args.quantity;
+    if (sql.includes('AS held')) return { recordset: [{held}] };
+    if (sql.includes('SELECT stockdeducted')) return { recordset: [{ ...pending, paymentmode: cashMode ? 'COD' : 'Razorpay', orderstatus: 'Order Placed' }] };
+    if (sql.includes('SELECT variantid, price, orderquantity')) return { recordset: [cartItem] };
+    if (sql.includes('SUM(CAST(orderquantity')) return { recordset: [{variantid, quantity: 2}] };
+    if (sql.includes('SELECT stockquantity')) return { recordset: [variant] };
     if (sql.includes('UPDATE b SET status')) {
       approvedBookings.push(this.args.booking);
       return { recordset: [{ affected: 1 }] };
@@ -58,6 +77,10 @@ class BookingRequest {
 const rows = ['p1', 'p2', null].map(mappedpartnerid => ({ mappedpartnerid }));
 stub('dotenv', { config() {} });
 stub('razorpay', class {
+  payments = { fetch: async id => {
+    if (!providerStatus) throw Error('provider unavailable');
+    return {id, status: providerStatus, amount: 12000, currency: 'INR', order_id: 'existing'};
+  } };
   orders = { create: async data => {
     orders++;
     return { ...data, id: 'test-order' };
@@ -114,6 +137,18 @@ stub('../src/config/db_dearbasket', {
           return { recordset: args.partner === 'p1' ? [{ transid: 'milk' }] : [] };
         }
         if (sql.includes('INSERT INTO tbl_product_orders')) return { recordset: [args] };
+        if (sql.includes('bookingid=@booking')) return {recordset: recoveredBooking ? [recoveredBooking] : []};
+        if (sql.includes('AS statusRows')) {
+          const owner = sql.includes('b.userid = @viewer') && args.viewer === 'customer';
+          const driver = sql.includes('b.mappedpartnerid = @viewer') && args.viewer === 'p1';
+          return {recordset:owner || driver ? [{quantity:1}] : []};
+        }
+        if (sql.includes('UPDATE s SET received=1')) {
+          assert.match(sql,/b.mappedpartnerid=@driver/);
+          assert.match(sql,/ISNULL\(s.received,0\)=0/);
+          assert.match(sql,/India Standard Time/);
+          return {recordset:[{affected:Number(args.driver === 'p1')}]};
+        }
         if (sql.includes('FROM dbo.tbl_dailymilkproducts')) {
           return { recordset: [{ name: 'Milk', price: 50, milkdeliverytype: 'Evening' }] };
         }
@@ -121,7 +156,9 @@ stub('../src/config/db_dearbasket', {
         if (sql.includes('fn_DailyMilkDashboard')) {
           assert.equal(args.FromDate, '2026-12-14');
           assert.equal(args.ToDate, '2026-12-15');
-          if (!sql.includes('WHERE mappedpartnerid = @PartnerId')) return { recordset: rows };
+          assert.match(sql, /booking.transid = dashboard.dailymilkbookingid AND booking.userid = dashboard.userid/);
+          assert.match(sql, /statusRow.adjustedquantity/);
+          if (!sql.includes('WHERE booking.mappedpartnerid = @PartnerId')) return { recordset: rows };
           assert.ok(args.PartnerId);
           return { recordset: rows.filter(row => row.mappedpartnerid === args.PartnerId) };
         }
@@ -145,6 +182,7 @@ const app = express();
 app.use(express.json());
 app.use(require('../src/routes/dearbasket/middleware/authenticate'));
 app.use(require('../src/routes/dearbasket/middleware/authorizeRequest'));
+app.use('/DailyMilkRegistration', require('../src/routes/dearbasket/DailyMilkRegistration'));
 app.use('/DailyMilkStatus', require('../src/routes/dearbasket/DailyMilkStatus'));
 app.use('/DailyMilkBooking', require('../src/routes/dearbasket/DailyMilkBooking'));
 app.use('/DearKitchen/Orders', require('../src/routes/dearbasket/Dear-Kitchen/DK_Orders'));
@@ -200,7 +238,7 @@ test('checkout uses the submitted address and checks eligibility for free delive
   assert.equal(milk.body.order.deliverycharge, 0);
 });
 test('new starts follow IST cutoff, keep assigned shift and allow continuous renewal', async t => {
-  const clock = t.mock.method(Date, 'now', () => Date.parse('2026-12-14T15:59:59Z'));
+  const clock = t.mock.method(Date, 'now', () => Date.parse('2026-12-14T13:59:59Z'));
   const book = (start, end, renewal = 0) => call('/DailyMilkBooking', 'USER', 'customer', {
     userid: 'customer', transid: 'test', bookingid: 'test', rcu: 'customer',
     productname: 'Milk', productid: 'milk', price: 50, quantity: 1,
@@ -211,7 +249,7 @@ test('new starts follow IST cutoff, keep assigned shift and allow continuous ren
   assert.equal(tomorrow.body.booking.deliverytype, 'Evening');
   assert.equal(deliveryDates.length, 30);
   assert.equal(deliveryDates.at(-1), '2027-01-13');
-  clock.mock.mockImplementation(() => Date.parse('2026-12-14T16:00:00Z'));
+  clock.mock.mockImplementation(() => Date.parse('2026-12-14T14:00:00Z'));
   const late = await book('2026-12-15', '2027-01-13');
   assert.equal(late.status, 400);
   assert.match(late.body.message, /2026-12-16/);
@@ -233,10 +271,11 @@ test('admin accounts reconcile delivered value against the exact booking', async
 test('partners see only their own rows, admins retain the full dashboard', async () => {
   const partner = await call(dashboard + '&partnerid=p2', 'PARTNER', 'p1');
   assert.equal(partner.status, 200);
-  assert.deepEqual(partner.body.Response, [rows[0]]);
-  assert.deepEqual((await call(dashboard, 'DELIVERYPARTNER', 'p2')).body.Response, [rows[1]]);
+  const normalized = rows.map(require('../src/routes/dearbasket/milkDashboardRows').normalizeMilkDashboardRow);
+  assert.deepEqual(partner.body.Response, [normalized[0]]);
+  assert.deepEqual((await call(dashboard, 'DELIVERYPARTNER', 'p2')).body.Response, [normalized[1]]);
   assert.deepEqual((await call(dashboard, 'PARTNER', 'p3')).body.Response, []);
-  assert.deepEqual((await call(dashboard, 'ADMIN', 'admin')).body.Response, rows);
+  assert.deepEqual((await call(dashboard, 'ADMIN', 'admin')).body.Response, normalized);
 });
 test('dashboard role restrictions and accounts permissions remain in place', async () => {
   assert.equal((await call(dashboard)).status, 401);
@@ -341,10 +380,7 @@ test('kitchen acceptance uses the conditional payment update and reports conflic
 });
 
 test('payment and webhook retries deduct once, shortages never partially deduct', async () => {
-  const source = require('node:fs').readFileSync(require.resolve('../src/routes/dearbasket/Payment'), 'utf8');
-  const deduct = Function('sql', 'IST_NOW_SQL', source.slice(source.indexOf('async function deductOrderStock'),
-    source.indexOf('async function markOrderPaid')) + ';return deductOrderStock')(
-      require('../src/config/db_dearbasket').sql, 'GETDATE()');
+  const { deductOrderStock: deduct } = require('../src/routes/dearbasket/groceryStock');
   inventory = { order: {}, stock: { a: { stockquantity: 20, isactive: 1 }, b: { stockquantity: 0, isactive: 1 } },
     lines: [{ variantid: 'a', quantity: 2 }] };
   try {
@@ -363,4 +399,85 @@ test('payment and webhook retries deduct once, shortages never partially deduct'
     assert.equal((await deduct({}, 'empty')).deducted, false);
     assert.equal(inventory.order.orderstatus, 'Stock Issue - Refund Pending');
   } finally { inventory = null; }
+});
+
+
+test('registration records and cancellation details stay private',async()=>{
+  for (const route of ['View','CheckUserForRegistration/other','cancellation-status/other']) {
+    assert.equal((await call('/DailyMilkRegistration/'+route,'USER','customer')).status,403);
+  }
+  assert.equal((await call('/DailyMilkRegistration/cancellation-request','USER','customer',{userid:'other'})).status,403);
+});
+
+test('milk status limits access to owners, assigned drivers and admins',async()=>{
+  for(const [role,id,count] of [['USER','customer',1],['USER','other',0],['PARTNER','p1',1],['PARTNER','p2',0]]) {
+    const result=await call('/DailyMilkStatus/Dates/b',role,id);
+    assert.equal(result.body.Response.length,count);
+  }
+  assert.equal((await call('/DailyMilkStatus','USER','customer')).status,403);
+  assert.equal((await call('/DailyMilkStatus/Dates/b','KITCHENPARTNER','k')).status,403);
+  const deliver=(id,more={})=>call('/DailyMilkStatus','PARTNER',id,{transid:'s',received:1,luu:'other',...more},'PUT');
+  assert.equal((await deliver('p1',{amount:10})).status,403);
+  assert.equal((await deliver('p2')).status,409);
+  assert.equal((await deliver('p1')).status,200);
+});
+
+test('extra milk replacement is owner scoped and preserves historical and delivered days',async()=>{
+  const save=id=>call('/DailyMilkStatus/cancel-dates-and-extra-milk','USER',id,
+    {transid:'b',extramilk:[{date:'2030-01-10',qty:1},{date:'2030-01-11',qty:0}]},'PUT');
+  assert.equal((await save('other')).status,404);
+  assert.equal(extraWrites.length,0);
+  assert.equal((await save('customer')).status,200);
+  assert.equal(extraWrites.length,2);
+  for (const query of extraWrites) {
+    assert.match(query,/SET extra = @qty/);
+    assert.match(query,/AND \[date\] = @date/);
+    assert.match(query,/received IS NULL/);
+    assert.match(query,/cancelled IS NULL/);
+    assert.match(query,/\[date\] > CAST.*India Standard Time/);
+  }
+});
+
+test('exact booking retry recovers after cutoff without recreating days', async()=>{
+  const payload={transid:'retry',bookingid:'retry',userid:'customer',rcu:'customer',productname:'Milk',
+    productid:'milk',quantity:1,price:50,deliverytype:'Evening',bookingstartdate:'2020-01-01',bookingenddate:'2020-01-30'};
+  recoveredBooking={...payload,startDay:payload.bookingstartdate,endDay:payload.bookingenddate};
+  const count=deliveryDates.length;
+  try {
+    const retry=(changes={})=>call('/DailyMilkBooking','USER','customer',{...payload,...changes});
+    assert.equal((await retry()).body.idempotent,true);
+    assert.equal((await retry({quantity:2})).status,409);
+    assert.equal((await retry({userid:'other'})).status,403);
+    assert.equal(deliveryDates.length,count);
+  } finally {recoveredBooking=null;}
+});
+test('authorized, failed and unavailable gateway responses never deduct', async () => {
+  const signature = require('node:crypto').createHmac('sha256', 'fixture').update('existing|pay_test').digest('hex');
+  for (const [status, result] of [['authorized',409], ['failed',409], [null,503]]) {
+    providerStatus = status;
+    const response = await call('/Payment/verify', 'USER', 'customer', {
+      orderId: 'checkout', orderType: 'GROCERY', razorpay_order_id: 'existing',
+      razorpay_payment_id: 'pay_test', razorpay_signature: signature
+    });
+    assert.equal(response.status, result, JSON.stringify(response.body));
+    assert.equal(cashDeductions, 0);
+  }
+});
+
+test('active holds block checkout and COD confirmation until enough units are available', async () => {
+  const confirm = () => call('/ProductOrder/confirm','ADMIN','admin',
+    {productorderid:'checkout', orderconfirmedby:'admin', luu:'admin'},'PUT');
+  try {
+    held = 19;
+    const checkout = await call('/Payment/create-order','USER','customer',
+      {orderId:'checkout',orderType:'GROCERY',userId:'customer'});
+    assert.equal(checkout.status,409);
+    cashMode = true;
+    assert.equal((await confirm()).status,409);
+    assert.equal(cashDeductions,0);
+    held = 18;
+    assert.equal((await confirm()).status,200);
+    assert.equal(cashDeductions,2);
+  } finally { held = 0; cashMode = false; }
+
 });

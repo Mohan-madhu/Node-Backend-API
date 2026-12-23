@@ -1,3 +1,4 @@
+const {hashPassword} = require('./auth/password');
 // routes/API/DEARBASKET/User.js
 const express = require('express');
 const router = express.Router();
@@ -154,7 +155,7 @@ router.put('/admin/accounts', async (req, res, next) => {
       .input('name', sql.VarChar(sql.MAX), name)
       .input('mobile', sql.VarChar(sql.MAX), mobile)
       .input('username', sql.VarChar(sql.MAX), username)
-      .input('password', sql.NVarChar(sql.MAX), password || null)
+      .input('password', sql.NVarChar(sql.MAX), password ? await hashPassword(password) : null)
       .input('dob', sql.VarChar(sql.MAX), clean(req.body.dob) || null)
       .input('profile', sql.VarChar(sql.MAX), clean(req.body.profile) || 'No File Uploaded')
       .input('address', sql.VarChar(sql.MAX), clean(req.body.address) || null)
@@ -694,6 +695,7 @@ router.put('/user-details', async (req, res, next) => {
 });
 
 router.put('/partner-details', async (req, res, next) => {
+  if (req.auth?.role !== 'ADMIN') return res.status(403).json({message:'Admin authorization required.'});
   try {
     const {
       userid,
@@ -714,11 +716,11 @@ router.put('/partner-details', async (req, res, next) => {
       .input('name', sql.NVarChar, name)
       .input('mobile', sql.VarChar, mobile)
       .input('username', sql.VarChar, username)
-      .input('password', sql.VarChar, password)
+      .input('password', sql.VarChar, password ? await hashPassword(password) : null)
       .input('luu', sql.VarChar, luu)
       .execute('sp_update_partner_details');
 
-    res.json({ Response: result.recordset });
+    res.json({ Response: (result.recordset || []).map(row => Object.fromEntries(Object.entries(row).filter(([name]) => !/password/i.test(name)))) });
   } catch (err) {
     next(err);
   }

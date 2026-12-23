@@ -2,6 +2,32 @@ const express = require('express');
 const router = express.Router();
 const { normalizeRole } = require('./auth/jwt');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
+const { normalizeMilkDashboardRow } = require('./milkDashboardRows');
+
+const today = "CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time' AS date)";
+const isAdmin = req => normalizeRole(req.auth?.role) === 'ADMIN';
+const isDriver = req => ['PARTNER','DELIVERYPARTNER'].includes(normalizeRole(req.auth?.role));
+const denied = res => res.status(403).json({message:'Milk access denied.'});
+
+// Scope the actual SELECT so reassignment takes effect immediately.
+function readScope(req, request, booking) {
+  if (isAdmin(req)) return '';
+  const field = isDriver(req) ? 'mappedpartnerid' : 'userid';
+  request.input('viewer', sql.VarChar, req.auth.userId);
+  return ' AND EXISTS (SELECT 1 FROM tbl_dailymilkbooking b WHERE b.transid = ' +
+    booking + ' AND b.' + field + ' = @viewer)';
+}
+
+router.use((req,res,next) => {
+  if (!req.auth?.userId) return denied(res);
+  res.set("Cache-Control", "no-store");
+  if (isAdmin(req)) return next();
+  const customer = normalizeRole(req.auth.role) === 'USER';
+  if (req.method === 'GET' && req.path !== '/' && !/^\/DailyMilkAccountsDashboard\/?$/i.test(req.path) && (customer || isDriver(req))) return next();
+  if (req.method === 'PUT' && customer && req.path === '/cancel-dates-and-extra-milk') return next();
+  if (req.method === 'PUT' && isDriver(req) && req.path === '/') return next();
+  return denied(res);
+});
 
 // GET all DailyMilkStatus
 router.get('/', async (req, res, next) => {
@@ -19,7 +45,9 @@ router.get('/', async (req, res, next) => {
 router.get('/Dates/:id', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = readScope(req, request, "statusRows.dailymilkbookingid");
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
       .query(`
         SELECT statusRows.*, statusTable.adjustedquantity
@@ -27,7 +55,7 @@ router.get('/Dates/:id', async (req, res, next) => {
         LEFT JOIN tbl_dailymilkstatus AS statusTable
           ON statusTable.dailymilkbookingid = statusRows.dailymilkbookingid
          AND CONVERT(date, statusTable.[date]) = CONVERT(date, statusRows.[date])
-        WHERE statusRows.dailymilkbookingid = @transid
+        WHERE statusRows.dailymilkbookingid = @transid${scope}
         ORDER BY statusRows.[date];
       `);
     res.json({ Response: result.recordset });
@@ -39,7 +67,9 @@ router.get('/Dates/:id', async (req, res, next) => {
 router.get('/Dates_old/:id', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = readScope(req, request, "tbl_dailymilkstatus.dailymilkbookingid");
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
       .query(`
         SELECT 
@@ -52,7 +82,7 @@ router.get('/Dates_old/:id', async (req, res, next) => {
           receivedtime,
           cans_returned
         FROM tbl_dailymilkstatus 
-        WHERE dailymilkbookingid = @transid;
+        WHERE dailymilkbookingid = @transid${scope};
       `);
     res.json({ Response: result.recordset });
   } catch (err) {
@@ -104,7 +134,7 @@ router.get('/Dashboard', async (req, res, next) => {
 
     // Default → today if not provided
     const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
 
     if (!from) from = today;
     if (!to) to = today;
@@ -116,12 +146,23 @@ router.get('/Dashboard', async (req, res, next) => {
     if (!admin) request.input("PartnerId", sql.VarChar, partnerId);
 
     const result = await request.query(`
-      SELECT *
-      FROM dbo.fn_DailyMilkDashboard(@FromDate, @ToDate)
-      ${admin ? '' : 'WHERE mappedpartnerid = @PartnerId'}
+      SELECT dashboard.*, booking.deliverytype AS booking_deliverytype,
+             booking.mappedpartnerid AS booking_partnerid, booking.price AS booking_price,
+             dailyStatus.adjustedquantity AS status_adjustedquantity
+      FROM dbo.fn_DailyMilkDashboard(@FromDate, @ToDate) AS dashboard
+      INNER JOIN tbl_dailymilkbooking AS booking
+        ON booking.transid = dashboard.dailymilkbookingid AND booking.userid = dashboard.userid
+      OUTER APPLY (
+        SELECT TOP (1) statusRow.adjustedquantity
+        FROM tbl_dailymilkstatus AS statusRow
+        WHERE statusRow.dailymilkbookingid = booking.transid
+          AND CONVERT(date, statusRow.[date]) = CONVERT(date, dashboard.[date])
+        ORDER BY COALESCE(statusRow.lum, statusRow.rcm) DESC, statusRow.transid DESC
+      ) AS dailyStatus
+      ${admin ? '' : 'WHERE booking.mappedpartnerid = @PartnerId'}
     `);
 
-    res.json({ Response: result.recordset });
+    res.json({ Response: result.recordset.map(normalizeMilkDashboardRow) });
 
   } catch (err) {
     next(err);
@@ -132,9 +173,11 @@ router.get('/Dashboard', async (req, res, next) => {
 router.get('/:id', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = readScope(req, request, "tbl_dailymilkstatus.dailymilkbookingid");
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
-      .query('SELECT * FROM tbl_dailymilkstatus WHERE transid = @transid;');
+      .query(`SELECT * FROM tbl_dailymilkstatus WHERE transid = @transid${scope};`);
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
@@ -228,7 +271,7 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
           typeof item.date === 'string' &&
           /^\d{4}-\d{2}-\d{2}$/.test(item.date) &&
           item.qty !== undefined &&
-          !isNaN(item.qty)
+          Number.isFinite(Number(item.qty)) && item.qty !== null && item.qty !== "" && Number(item.qty) >= 0
       );
     }
 
@@ -236,7 +279,7 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
       ? reducedmilk.filter((item) => item && isDate(item.date) && item.qty !== undefined && Number.isFinite(Number(item.qty)))
       : [];
 
-    if ((datesProvided && validDates.length === 0) || (extraProvided && validExtraMilk.length === 0) || (reducedProvided && validReducedMilk.length === 0)) {
+    if ((datesProvided && validDates.length !== new Set(dates).size) || (extraProvided && validExtraMilk.length !== extramilk.length) || (reducedProvided && validReducedMilk.length !== reducedmilk.length)) {
       return res.status(400).json({ message: 'One or more supplied date/quantity entries are invalid.' });
     }
 
@@ -251,8 +294,9 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
 
       const bookingReq = new sql.Request(transaction);
       bookingReq.input('transid', sql.NVarChar, transid);
+      bookingReq.input('owner', sql.VarChar, req.auth.userId);
       const bookingRes = await bookingReq.query(`
-        SELECT TOP 1 transid FROM tbl_dailymilkbooking WHERE transid = @transid;
+        SELECT TOP 1 transid FROM tbl_dailymilkbooking WITH (UPDLOCK,HOLDLOCK) WHERE transid = @transid ${isAdmin(req) ? '' : 'AND userid = @owner'};
       `);
       if (!bookingRes.recordset?.length) {
         throw Object.assign(new Error('Daily milk booking not found.'), { statusCode: 404 });
@@ -282,14 +326,6 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
       }
 
       if (extraProvided) {
-        const clearReq = new sql.Request(transaction);
-        clearReq.input('transid', sql.NVarChar, transid);
-        await clearReq.query(`
-          UPDATE tbl_dailymilkstatus
-          SET extra = NULL, lum = DATEADD(MINUTE, 330, GETUTCDATE())
-          WHERE dailymilkbookingid = @transid;
-        `);
-
         for (const item of validExtraMilk) {
           const extraReq = new sql.Request(transaction);
           extraReq.input('transid', sql.NVarChar, transid);
@@ -298,7 +334,7 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
           const resUpd = await extraReq.query(`
             UPDATE tbl_dailymilkstatus
             SET extra = @qty, lum = DATEADD(MINUTE, 330, GETUTCDATE())
-            WHERE dailymilkbookingid = @transid AND [date] = @date
+            WHERE dailymilkbookingid = @transid AND [date] = @date AND [date] > ${today}
               AND cancelled IS NULL AND received IS NULL;
             SELECT @@ROWCOUNT AS affectedRows;
           `);
@@ -320,7 +356,7 @@ router.put('/cancel-dates-and-extra-milk', async (req, res, next) => {
             SET adjustedquantity = @qty, lum = DATEADD(MINUTE, 330, GETUTCDATE())
             FROM tbl_dailymilkstatus s
             WHERE s.dailymilkbookingid = @transid
-              AND s.[date] = @date
+              AND s.[date] = @date AND s.[date] > ${today}
               AND s.cancelled IS NULL
               AND s.received IS NULL
               AND @qty > 0
@@ -361,6 +397,26 @@ router.put('/', async (req, res, next) => {
 
     const id = req.body.transid;
     if (!id) return res.status(400).json({ message: 'transid is required.' });
+
+    if (!isAdmin(req)) {
+      const cans = req.body.cans_returned ?? 0;
+      if (req.body.received !== 1 || !Number.isSafeInteger(cans) || cans < 0 || cans > 2 ||
+          Object.keys(req.body).some(k => !['transid','received','cans_returned','luu'].includes(k))) return denied(res);
+      const result = await pool.request()
+        .input('driver',sql.VarChar,req.auth.userId)
+        .input('id',sql.NVarChar,id)
+        .input('cans',sql.Int,cans)
+        .query(`
+          UPDATE s SET received=1, cans_returned=@cans, luu=@driver,
+            receivedtime=DATEADD(MINUTE,330,GETUTCDATE()), lum=DATEADD(MINUTE,330,GETUTCDATE())
+          FROM tbl_dailymilkstatus s JOIN tbl_dailymilkbooking b ON b.transid=s.dailymilkbookingid
+          WHERE s.transid=@id AND b.mappedpartnerid=@driver AND b.status=1
+            AND s.cancelled IS NULL AND ISNULL(s.received,0)=0 AND CONVERT(date,s.[date])=${today};
+          SELECT @@ROWCOUNT AS affected;
+        `);
+      if (!result.recordset[0]?.affected) return res.status(409).json({message:'Delivery unavailable or already recorded. Refresh orders.'});
+      return res.json({message:'Milk delivered successfully.'});
+    }
 
     const allowedFields = [
       'dailymilkbookingid',

@@ -3,6 +3,17 @@ const router = express.Router();
 const { firstMilkDate } = require('./dailyMilkFirstDate');
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
+function bookingScope(req, request, alias = '') {
+  if (req.auth?.role === 'ADMIN') return '';
+  const field = req.auth?.role === 'USER' ? 'userid'
+    : ['PARTNER','DELIVERYPARTNER'].includes(req.auth?.role) ? 'mappedpartnerid' : null;
+  if (!field || !req.auth?.userId) return ' AND 1=0';
+  request.input('viewer', sql.VarChar, req.auth.userId);
+  return ' AND ' + alias + field + ' = @viewer';
+}
+
+router.delete('/', (req,res,next) => req.auth?.role === 'ADMIN' ? next() : res.sendStatus(403));
+
 // GET all DailyMilkProducts
 router.get('/', async (req, res, next) => {
   try {
@@ -56,12 +67,14 @@ router.get('/with-delivery-type', async (req, res, next) => {
 router.get('/active-bookings', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, '');
+    const result = await request
       .query(`SELECT *
 FROM tbl_dailymilkbooking
 WHERE bookingenddate >= (SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time')
   AND bookingstartdate <= (SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time')
-ORDER BY rcm DESC;`);
+${scope} ORDER BY rcm DESC;`);
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
@@ -112,9 +125,11 @@ router.get('/DailyMilkApproval', async (req, res, next) => {
 router.get('/:id', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, '');
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
-      .query('SELECT * FROM tbl_dailymilkbooking WHERE transid = @transid;');
+      .query(`SELECT * FROM tbl_dailymilkbooking WHERE transid = @transid${scope};`);
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
@@ -124,7 +139,9 @@ router.get('/:id', async (req, res, next) => {
 router.get('/UserBookings/:id', async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, '');
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
       .query(`
         
@@ -139,7 +156,7 @@ SELECT *,
            AND isbenefitsactive = 1
        ) AS pregnancy_status
 FROM tbl_dailymilkbooking
-WHERE dailymilkregistrationid = @transid
+WHERE dailymilkregistrationid = @transid${scope}
 ORDER BY 
     CASE 
         WHEN bookingenddate >= CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'India Standard Time' AS DATE) 
@@ -162,7 +179,9 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
     res.set('Cache-Control', 'no-store');
     await poolConnect;
 
-    const result = await pool.request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, 'b.');
+    const result = await request
       .input('transid', sql.VarChar, req.params.id)
       .query(`
         WITH payment_rows AS (
@@ -191,7 +210,7 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
             COALESCE(s.received, 0) AS received_flag
           FROM tbl_dailymilkbooking b
           LEFT JOIN tbl_dailymilkstatus s ON s.dailymilkbookingid = b.transid
-          WHERE b.userid = @transid
+          WHERE b.userid = @transid${scope}
         ), totals AS (
           SELECT
             MAX(dailymilkstatusid) AS dailymilkstatusid,
@@ -241,10 +260,11 @@ router.get('/GetUserPaymentDetails/:id', async (req, res, next) => {
 router.get("/CheckUser/:id", async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool
-      .request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, '');
+    const result = await request
       .input("transid", sql.VarChar, req.params.id)
-      .query("SELECT * FROM tbl_dailymilkbooking WHERE dailymilkregistrationid = @transid;");
+      .query(`SELECT * FROM tbl_dailymilkbooking WHERE dailymilkregistrationid = @transid${scope};`);
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
@@ -254,10 +274,11 @@ router.get("/CheckUser/:id", async (req, res, next) => {
 router.get("/CheckUser1/:id", async (req, res, next) => {
   try {
     await poolConnect;
-    const result = await pool
-      .request()
+    const request = pool.request();
+    const scope = bookingScope(req, request, '');
+    const result = await request
       .input("transid", sql.VarChar, req.params.id)
-      .query("SELECT * FROM tbl_dailymilkbooking WHERE dailymilkregistrationid = @transid;");
+      .query(`SELECT * FROM tbl_dailymilkbooking WHERE dailymilkregistrationid = @transid${scope};`);
     res.json({ Response: result.recordset });
   } catch (err) {
     next(err);
@@ -289,6 +310,11 @@ router.post('/', async (req, res, next) => {
       renewal
     } = req.body;
 
+    if (!req.auth?.userId || !(req.auth.role === 'ADMIN' ||
+        (req.auth.role === 'USER' && userid === req.auth.userId))) {
+      return res.status(403).json({message:'Booking access denied.'});
+    }
+    if (!transid) return res.status(400).json({message:'Missing booking request ID.'});
     // Basic Input Validation
     if (!bookingid || !userid || !productid || !productname || price === undefined || quantity === undefined || !deliverytype || !bookingstartdate || !bookingenddate || !rcu) {
       return res.status(400).json({
@@ -299,6 +325,28 @@ router.post('/', async (req, res, next) => {
       return res.status(400).json({
         message: "Price and Quantity must be valid numbers."
       });
+    }
+
+    // Recover committed requests even if the first-day cutoff passed during a timeout.
+    await poolConnect;
+    const previous = await pool.request()
+      .input('id', sql.VarChar, transid)
+      .input('booking', sql.VarChar, bookingid)
+      .input('owner', sql.VarChar, userid)
+      .query(`SELECT transid, bookingid, productid, quantity, dailymilkregistrationid, deliverytype,
+        CONVERT(char(10),bookingstartdate,23) AS startDay,
+        CONVERT(char(10),bookingenddate,23) AS endDay
+        FROM dbo.tbl_dailymilkbooking WHERE userid=@owner AND transid=@id AND bookingid=@booking`);
+    const existing = previous.recordset[0];
+    if (existing) {
+      if (String(existing.productid).toLowerCase() !== String(productid).toLowerCase() ||
+          Number(existing.quantity) !== Number(quantity) ||
+          (Number(renewal) === 1 && existing.deliverytype !== deliverytype) ||
+          String(existing.dailymilkregistrationid || '').toLowerCase() !== String(dailymilkregistrationid || '').toLowerCase() ||
+          existing.startDay !== bookingstartdate || existing.endDay !== bookingenddate) {
+        return res.status(409).json({message:'Booking request changed. Check your bookings.'});
+      }
+      return res.json({booking:existing, idempotent:true});
     }
 
     // Renewals continue from the previous booking. New subscriptions use IST
@@ -429,11 +477,15 @@ router.post('/', async (req, res, next) => {
       .input('rcu', rcu)
       .input('renewal', renewal || 0)
       .query(`
+        IF NOT EXISTS (SELECT 1 FROM dbo.tbl_dailymilkregistration WITH (UPDLOCK,HOLDLOCK)
+          WHERE transid=@dailymilkregistrationid AND userid=@userid AND status=1)
+          THROW 51002, 'Active milk registration required.', 1;
+
         IF EXISTS (
           SELECT 1 FROM dbo.tbl_dailymilkbooking WITH (UPDLOCK, HOLDLOCK)
-          WHERE userid = @userid
+          WHERE transid = @transid OR bookingid = @bookingid OR (userid = @userid
             AND bookingstartdate <= @bookingenddate
-            AND bookingenddate >= @bookingstartdate
+            AND bookingenddate >= @bookingstartdate)
         )
           THROW 51001, 'An overlapping Daily Milk booking already exists for this user.', 1;
 
@@ -665,6 +717,7 @@ WHERE s.orderid IS NULL;
     } catch (rollbackErr) {
       console.error("Error during transaction rollback:", rollbackErr);
     }
+    if (err.number === 51002) return res.status(403).json({message:'Active milk registration required.'});
     if (String(err?.message || '').includes('An overlapping Daily Milk booking already exists')) {
       return res.status(409).json({ message: 'An overlapping Daily Milk booking already exists for this user.' });
     }

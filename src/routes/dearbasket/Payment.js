@@ -149,122 +149,8 @@ async function saveRazorpayOrder(orderType, orderId, razorpayOrderId) {
     `);
 }
 
-/**
- * Deducts variant stock for a grocery order exactly once.
- *
- * Must run inside an open transaction. The order row is locked (UPDLOCK) and
- * stockdeducted is checked so /verify and /webhook cannot double-deduct.
- *
- * Returns:
- *   { deducted: true }                       -> stock deducted (or already was)
- *   { deducted: false, insufficient: [...] } -> payment kept, order flagged for refund
- */
-async function deductOrderStock(transaction, orderId) {
-  const orderResult = await new sql.Request(transaction)
-    .input("orderid", sql.VarChar(sql.MAX), String(orderId))
-    .query(`
-      SELECT stockdeducted, ordercancelled, orderstatus
-      FROM dbo.tbl_product_orders WITH (UPDLOCK, ROWLOCK)
-      WHERE productorderid = @orderid;
-    `);
-
-  const order = orderResult.recordset?.[0];
-  if (!order) {
-    return { deducted: false, insufficient: [], notFound: true };
-  }
-
-  if (Number(order.stockdeducted) === 1) {
-    return { deducted: true, alreadyDeducted: true, insufficient: [] };
-  }
-
-  // Never touch stock for a cancelled order or one already awaiting a refund.
-  // This covers late/duplicate webhook events arriving after cancellation or
-  // after the insufficient-stock path flagged the order.
-  if (Number(order.ordercancelled) === 1) {
-    return { deducted: false, insufficient: [], cancelled: true };
-  }
-
-  if (String(order.orderstatus || "").trim() === "Stock Issue - Refund Pending") {
-    return { deducted: false, insufficient: [], flaggedForRefund: true };
-  }
-
-  const linesResult = await new sql.Request(transaction)
-    .input("orderid", sql.VarChar(sql.MAX), String(orderId))
-    .query(`
-      SELECT variantid, SUM(CAST(orderquantity AS INT)) AS quantity
-      FROM dbo.tbl_product_order_details
-      WHERE productorderid = @orderid
-        AND variantid IS NOT NULL
-      GROUP BY variantid
-      HAVING SUM(CAST(orderquantity AS INT)) > 0
-      ORDER BY variantid;
-    `);
-
-  const lines = linesResult.recordset || [];
-
-  // Check every variant first while holding UPDLOCK on each row. Lines are
-  // ordered by variantid so concurrent orders lock rows in the same order.
-  const insufficient = lines.length ? [] : [{ reason: "Missing order items" }];
-  for (const line of lines) {
-    const stockResult = await new sql.Request(transaction)
-      .input("variantid", sql.VarChar(sql.MAX), String(line.variantid))
-      .query(`
-        SELECT stockquantity, isactive
-        FROM dbo.tbl_productvariants WITH (UPDLOCK, ROWLOCK)
-        WHERE variantid = @variantid;
-      `);
-
-    const variant = stockResult.recordset?.[0];
-    const available = Number(variant?.stockquantity ?? 0);
-    const requested = Number(line.quantity || 0);
-
-    if (!variant || Number(variant.isactive) !== 1 || !Number.isFinite(available) || available < requested) {
-      insufficient.push({
-        variantid: String(line.variantid),
-        requested,
-        available: variant ? available : 0,
-      });
-    }
-  }
-
-  if (insufficient.length > 0) {
-    // Payment is already captured. Keep it, skip the deduction and flag the
-    // order so the admin team can refund it manually.
-    await new sql.Request(transaction)
-      .input("orderid", sql.VarChar(sql.MAX), String(orderId))
-      .query(`
-        UPDATE dbo.tbl_product_orders
-        SET orderstatus = 'Stock Issue - Refund Pending',
-            luu = 'SYSTEM',
-            lum = ${IST_NOW_SQL}
-        WHERE productorderid = @orderid;
-      `);
-    return { deducted: false, insufficient };
-  }
-
-  for (const line of lines) {
-    await new sql.Request(transaction)
-      .input("variantid", sql.VarChar(sql.MAX), String(line.variantid))
-      .input("quantity", sql.Int, Number(line.quantity || 0))
-      .query(`
-        UPDATE dbo.tbl_productvariants
-        SET stockquantity = ISNULL(stockquantity, 0) - @quantity,
-            luu = 'SYSTEM',
-            lcm = ${IST_NOW_SQL}
-        WHERE variantid = @variantid;
-      `);
-  }
-
-  await new sql.Request(transaction)
-    .input("orderid", sql.VarChar(sql.MAX), String(orderId))
-    .query(`
-      UPDATE dbo.tbl_product_orders
-      SET stockdeducted = 1, lum = ${IST_NOW_SQL}
-      WHERE productorderid = @orderid;
-    `);
-
-  return { deducted: true, insufficient: [] };
-}
+const { queueRefund } = require('./groceryRefunds');
+const { deductOrderStock, reserveCheckout } = require('./groceryStock');
 
 async function markOrderPaid({ orderType, orderId, paymentId, signature }) {
   const { table, idColumn } = orderTable(orderType);
@@ -272,6 +158,16 @@ async function markOrderPaid({ orderType, orderId, paymentId, signature }) {
   await transaction.begin();
 
   try {
+    if (orderType === 'GROCERY') {
+      if (!paymentId) throw new Error('Capture requires a payment identifier');
+      const locked = await new sql.Request(transaction)
+        .input('id', sql.VarChar(sql.MAX), String(orderId))
+        .query('SELECT paymentstatus FROM dbo.tbl_product_orders WITH (UPDLOCK, ROWLOCK) WHERE productorderid=@id');
+      if (locked.recordset[0]?.paymentstatus === 'Refunded') {
+        await transaction.commit();
+        return { updated: 0, stock: null };
+      }
+    }
     const result = await new sql.Request(transaction)
       .input("orderid", sql.VarChar(sql.MAX), String(orderId))
       .input("paymentid", sql.VarChar(100), paymentId || null)
@@ -296,6 +192,9 @@ async function markOrderPaid({ orderType, orderId, paymentId, signature }) {
       // Run even when updated = 0: a previous verify/webhook may have marked
       // the order paid without deducting stock. The flag keeps it idempotent.
       stock = await deductOrderStock(transaction, orderId);
+      if (updated && !stock.deducted && (stock.cancelled || stock.insufficient?.length)) {
+        await queueRefund(transaction, orderId, paymentId);
+      }
     }
 
     await transaction.commit();
@@ -356,7 +255,7 @@ async function markFailedByRazorpayOrderId({ razorpayOrderId }) {
     .query(`
       UPDATE dbo.tbl_product_orders
       SET paymentstatus = 'Failed', paymentmode = 'Razorpay'
-      WHERE razorpay_order_id = @rzporderid AND ISNULL(paymentstatus, '') <> 'Paid';
+      WHERE razorpay_order_id = @rzporderid AND ISNULL(paymentstatus, '') NOT IN ('Paid','Refunded');
 
       UPDATE dbo.tbl_dk_orders
       SET paymentstatus = 'Failed', paymentmode = 'Razorpay'
@@ -846,6 +745,9 @@ router.post("/create-order", async (req, res, next) => {
     }
     const amount = computeAmountPaise(orderType, order);
     if (order.razorpay_order_id) {
+      if (orderType === "GROCERY" && !await reserveCheckout(orderId, order.razorpay_order_id)) {
+        return res.status(409).json({ message: "Stock unavailable or reserved. Refresh your cart before paying." });
+      }
       return res.json({
         Response: {
           keyId: KEY_ID,
@@ -882,7 +784,13 @@ router.post("/create-order", async (req, res, next) => {
       });
     }
 
-    await saveRazorpayOrder(orderType, orderId, razorpayOrder.id);
+    if (orderType === "GROCERY") {
+      const reservedId = await reserveCheckout(orderId, razorpayOrder.id);
+      if (!reservedId) return res.status(409).json({ message: "Stock unavailable or reserved. Refresh your cart before paying." });
+      razorpayOrder.id = reservedId;
+    } else {
+      await saveRazorpayOrder(orderType, orderId, razorpayOrder.id);
+    }
 
     return res.json({
       Response: {
@@ -944,22 +852,21 @@ router.post("/verify", async (req, res, next) => {
       return res.status(400).json({ message: "Payment signature verification failed." });
     }
 
-    // Best-effort cross-check with Razorpay (signature is already valid).
+    // A signed checkout callback can arrive before capture. Leave the
+    // order pending until a verified capture or the signed webhook.
+    let payment;
     try {
-      const payment = await getClient().payments.fetch(razorpayPaymentId);
-      if (payment) {
-        if (payment.order_id && String(payment.order_id) !== String(razorpayOrderId)) {
-          return res.status(400).json({ message: "Payment belongs to a different Razorpay order." });
-        }
-        if (payment.amount && Number(payment.amount) !== computeAmountPaise(orderType, order).paise) {
-          return res.status(400).json({ message: "Paid amount does not match the order amount." });
-        }
-        if (String(payment.status || "").toLowerCase() === "failed") {
-          return res.status(400).json({ message: "Razorpay reports this payment as failed." });
-        }
-      }
-    } catch (err) {
-      console.warn("[payment] payment fetch skipped:", err?.message || err);
+      payment = await getClient().payments.fetch(razorpayPaymentId);
+    } catch {
+      return res.status(503).json({ message: "Payment unconfirmed. Check My Orders before retrying." });
+    }
+    if (!payment || payment.order_id !== razorpayOrderId ||
+        Number(payment.amount) !== computeAmountPaise(orderType, order).paise ||
+        payment.currency !== CURRENCY || payment.id !== razorpayPaymentId) {
+      return res.status(400).json({ message: "Payment details do not match this order." });
+    }
+    if (payment.status !== "captured" || payment.captured === false) {
+      return res.status(409).json({ message: "Payment capture unconfirmed. Check My Orders before retrying." });
     }
 
     const paymentResult = await markOrderPaid({
@@ -977,7 +884,7 @@ router.post("/verify", async (req, res, next) => {
         ? {
             code: "STOCK_ISSUE",
             message:
-              "Payment received, but the order cannot be fulfilled. Please contact support about a refund.",
+              "Payment received but the order cannot be fulfilled. Refund pending. Please do not pay again.",
             items: paymentResult.stock.insufficient,
           }
         : null;

@@ -1,3 +1,4 @@
+const {hashPassword} = require('./auth/password');
 const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
@@ -32,7 +33,7 @@ router.post('/', async (req, res, next) => {
       .input('fullname', sql.NVarChar(150), fullname)
       .input('mobile', sql.VarChar(15), mobile)
       .input('username', sql.VarChar(100), username)
-      .input('password', sql.NVarChar(500), password)
+      .input('password', sql.NVarChar(500), password ? await hashPassword(password) : null)
       .input('dob', sql.Date, req.body.dob || null)
       .input('address', sql.NVarChar(500), address)
       .input('city', sql.NVarChar(100), clean(req.body.city) || null)

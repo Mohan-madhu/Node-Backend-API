@@ -3,6 +3,16 @@ const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
 
+router.use((req,res,next) => {
+  if (req.auth?.role === 'ADMIN') return next();
+  const owner = id => req.auth?.role === 'USER' && !!id && id === req.auth.userId;
+  if (req.method === 'POST' && (req.path === '/' ||
+      (req.path === '/cancellation-request' && owner(req.body?.userid)))) return next();
+  if (req.method === 'GET' && ['/CheckUserForRegistration/', '/cancellation-status/']
+      .some(prefix => req.path === prefix + req.auth.userId && owner(req.auth.userId))) return next();
+  return res.status(403).json({message:'Milk registration access denied.'});
+});
+
 router.get("/CheckUserForRegistration/:id", async (req, res, next) => {
   try {
  

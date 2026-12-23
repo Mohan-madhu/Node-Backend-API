@@ -56,7 +56,7 @@ const authorizeRequest = (req, res, next) => {
   // A partner's default order board is server-scoped to the authenticated
   // partner. Do not expose the unscoped pending-order collection to clients.
   if (path === "/ProductOrder/partner/current" && method === "GET") {
-    return roleAllowed(req, ADMIN_OR_PARTNER)
+    return roleAllowed(req, ADMIN_OR_DELIVERY)
       ? next()
       : res.status(403).json({ message: "Partner authorization required." });
   }
@@ -139,7 +139,7 @@ const authorizeRequest = (req, res, next) => {
     ["/ProductOrder/confirm", "/ProductOrder/pack", "/ProductOrder/outfordelivery", "/ProductOrder/deliver"]
       .includes(path) && method === "PUT"
   ) {
-    return roleAllowed(req, ADMIN_OR_PARTNER)
+    return roleAllowed(req, ADMIN_OR_DELIVERY)
       ? next()
       : res.status(403).json({ message: "Order operations authorization required." });
   }
@@ -148,6 +148,12 @@ const authorizeRequest = (req, res, next) => {
   // consumed by the Admin application, so reads must not expose configuration
   // metadata to customer or partner tokens either.
   if (path.startsWith("/AdminSettings")) {
+    return roleAllowed(req, ADMIN)
+      ? next()
+      : res.status(403).json({ message: "Admin authorization required." });
+  }
+
+  if (path.startsWith("/AdminDashboard")) {
     return roleAllowed(req, ADMIN)
       ? next()
       : res.status(403).json({ message: "Admin authorization required." });

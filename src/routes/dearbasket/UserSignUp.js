@@ -1,3 +1,4 @@
+const {hashPassword} = require('./auth/password');
 
 // routes/API/DEARBASKET/UserSignUp.js
 const express = require('express');
@@ -71,7 +72,7 @@ router.post("/", async (req, res, next) => {
     request.input("mobile", sql.NVarChar(20), mobile);
     request.input("usertype", sql.NVarChar(50), usertype);
     request.input("username", sql.NVarChar(200), username);
-    request.input("password", sql.NVarChar(200), password);
+    request.input("password", sql.NVarChar(200), password ? await hashPassword(password) : null);
     request.input("rcu", sql.NVarChar(200), rcu);
 
     // Outputs
@@ -155,7 +156,7 @@ router.post('/bak', async (req, res, next) => {
     request.input('mobile', sql.NVarChar, mobile);
     request.input('usertype', sql.NVarChar, usertype);
     request.input('username', sql.NVarChar, username);
-    request.input('password', sql.NVarChar, password);
+    request.input('password', sql.NVarChar, password ? await hashPassword(password) : null);
     request.input('rcu', sql.NVarChar, rcu);
 
     // output parameters

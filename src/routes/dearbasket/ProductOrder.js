@@ -1,4 +1,5 @@
 const { buildOrderPartners } = require('./orderAnalyticsGroups');
+const { isDeliveryRole, mergeDeliveryBoard, OPEN_GROCERY_SQL, PAID_OR_COD_SQL } = require('./groceryDelivery');
 const express = require('express');
 const router = express.Router();
 const { pool, poolConnect, sql } = require('../../config/db_dearbasket');
@@ -13,7 +14,34 @@ const ensureOrderOwner = (req, userid) =>
     : { status: 403, message: 'You can only access your own order.' };
 
 // The payment and stock update commits together. Check the current row at each transition.
-const canFulfillSql = "(UPPER(LTRIM(RTRIM(ISNULL(paymentmode, '')))) NOT IN ('ONLINE','RAZORPAY') OR UPPER(LTRIM(RTRIM(paymentstatus))) = 'PAID')";
+const { deductOrderStock, releaseHold } = require('./groceryStock');
+
+// Both confirmation endpoints must commit the status and COD inventory together.
+async function confirmWithStock(id, update) {
+  const tx = new sql.Transaction(pool);
+  await tx.begin();
+  try {
+    const order = (await new sql.Request(tx)
+      .input('id', sql.VarChar(sql.MAX), id)
+      .query('SELECT paymentmode FROM dbo.tbl_product_orders WITH (UPDLOCK, ROWLOCK) WHERE productorderid=@id')).recordset[0];
+    if (/^(cod|cash on delivery)$/i.test(String(order?.paymentmode).trim())) {
+      const stock = await deductOrderStock(tx, id, 'cod');
+      if (!stock.deducted) {
+        await tx.rollback();
+        return { recordset: [{ affected: 0 }] };
+      }
+    }
+    const result = await update(new sql.Request(tx));
+    if (result.recordset[0].affected) await tx.commit();
+    else await tx.rollback();
+    return result;
+  } catch (error) {
+    try { await tx.rollback(); } catch {}
+    throw error;
+  }
+}
+
+const canFulfillSql = "ISNULL(stockdeducted, 0) = 1 AND (UPPER(LTRIM(RTRIM(paymentmode))) IN ('COD','CASH ON DELIVERY') OR UPPER(LTRIM(RTRIM(paymentstatus))) = 'PAID')";
 const normalizeOrderStatus = (value) => String(value || '').trim().toLowerCase();
 const canTransitionOrder = (from, to) => {
   const current = normalizeOrderStatus(from);
@@ -431,24 +459,16 @@ router.get('/partner/current', async (req, res, next) => {
     }
 
     const request = pool.request();
-    const [dailyMilkResult, ordersResult] = await Promise.all([
+    const [dailyMilkResult, ordersResult, openResult] = await Promise.all([
       request.query("SELECT * FROM fn_get_today_dailymilk_deliveries()"),
-      request.execute("sp_get_all_orders")
+      pool.request().execute("sp_get_all_orders"),
+      pool.request().query(`SELECT * FROM tbl_product_orders WHERE ${OPEN_GROCERY_SQL}`)
     ]);
 
-    const assignedOrders = [
+    const assignedOrders = mergeDeliveryBoard([
       ...(dailyMilkResult.recordset || []),
       ...(ordersResult.recordset || [])
-    ].filter((item) => {
-      const status = String(item?.orderstatus || '').trim().toLowerCase();
-      return (
-        String(item?.mappedpartnerid || '').toLowerCase() === partnerid.toLowerCase() &&
-        Number(item?.ordercancelled || 0) !== 1 &&
-        status !== 'cancelled' &&
-        Number(item?.orderdelivered || 0) !== 1 &&
-        status !== 'delivered'
-      );
-    });
+    ], openResult.recordset || [], partnerid);
 
     res.json({ Response: assignedOrders });
   } catch (err) {
@@ -1065,7 +1085,7 @@ router.put('/status', async (req, res, next) => {
       const result = await cancelProductOrder({ productorderid, ordercalcelledby: luu, luu });
       return res.status(result.status).json({ message: result.message });
     }
-    const result = await pool.request()
+    const update = request => request
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderstatus', sql.VarChar(sql.MAX), orderstatus)
       .input('previousStatus', sql.VarChar(sql.MAX), currentStatus)
@@ -1079,6 +1099,9 @@ router.put('/status', async (req, res, next) => {
         SELECT @@ROWCOUNT AS affected;
       `);
 
+    const result = normalizeOrderStatus(orderstatus) === 'confirmed'
+      ? await confirmWithStock(productorderid, update)
+      : await update(pool.request());
     if (result.recordset[0].affected === 0) {
       return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
@@ -1096,6 +1119,7 @@ router.put('/status', async (req, res, next) => {
 // PUT - Confirm Order
 router.put('/confirm', async (req, res, next) => {
   try {
+    if (!isAdminRequest(req)) return res.status(403).json({ message: 'Only admin may confirm or pack grocery orders.' });
     const { productorderid, orderconfirmedby, luu } = req.body;
 
     if (!productorderid || !orderconfirmedby || !luu) {
@@ -1105,7 +1129,7 @@ router.put('/confirm', async (req, res, next) => {
     }
 
     await poolConnect;
-    const result = await pool.request()
+    const update = request => request
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderconfirmedby', sql.VarChar(sql.MAX), orderconfirmedby)
       .input('luu', sql.VarChar(sql.MAX), luu)
@@ -1131,6 +1155,7 @@ router.put('/confirm', async (req, res, next) => {
     //   SELECT @@ROWCOUNT AS affected;
     // `)
 
+    const result = await confirmWithStock(productorderid, update);
     if (result.recordset[0].affected === 0) {
       return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
     }
@@ -1146,6 +1171,7 @@ router.put('/confirm', async (req, res, next) => {
 // PUT - Pack Order
 router.put('/pack', async (req, res, next) => {
   try {
+    if (!isAdminRequest(req)) return res.status(403).json({ message: 'Only admin may confirm or pack grocery orders.' });
     const { productorderid, orderpackedby, luu } = req.body;
 
     if (!productorderid || !orderpackedby || !luu) {
@@ -1185,7 +1211,15 @@ router.put('/pack', async (req, res, next) => {
 // PUT - Out for Delivery
 router.put('/outfordelivery', async (req, res, next) => {
   try {
-    const { productorderid, orderoutofdeliveryby, luu } = req.body;
+    const productorderid = req.body.productorderid;
+    const driver = isDeliveryRole(req.auth?.role);
+    if (!driver && !isAdminRequest(req)) return res.status(403).json({ message: 'Delivery authorization required.' });
+    const actor = String(req.auth?.userId || '').trim();
+    const orderoutofdeliveryby = driver ? actor : req.body.orderoutofdeliveryby;
+    const luu = actor;
+    const assignmentGuard = driver
+      ? " AND ((isdailymilkuser = 0 AND NULLIF(LTRIM(RTRIM(mappedpartnerid)), '') IS NULL) OR LOWER(LTRIM(RTRIM(mappedpartnerid))) = LOWER(@deliveryPartner)) AND (NULLIF(LTRIM(RTRIM(orderoutofdeliveryby)), '') IS NULL OR LOWER(LTRIM(RTRIM(orderoutofdeliveryby))) = LOWER(@deliveryPartner))"
+      : " AND ISNULL(isdailymilkuser, -1) <> 0";
 
     if (!productorderid || !orderoutofdeliveryby || !luu) {
       return res.status(400).json({
@@ -1195,22 +1229,27 @@ router.put('/outfordelivery', async (req, res, next) => {
 
     await poolConnect;
     const result = await pool.request()
+      .input('deliveryPartner', sql.VarChar(sql.MAX), driver ? actor : null)
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderoutofdeliveryby', sql.VarChar(sql.MAX), orderoutofdeliveryby)
       .input('luu', sql.VarChar(sql.MAX), luu)
       .query(`
         UPDATE tbl_product_orders
-        SET orderoutofdelivery = 1, orderoutofdeliveryby = @orderoutofdeliveryby, 
+        SET mappedpartnerid = CASE WHEN @deliveryPartner IS NOT NULL THEN @deliveryPartner ELSE mappedpartnerid END,
+            orderoutofdelivery = 1, orderoutofdeliveryby = @orderoutofdeliveryby,
             orderoutofdeliverytime = DATEADD(MINUTE, 330, GETUTCDATE()), orderstatus = 'Out for Delivery',
             luu = @luu, lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
             AND ${canFulfillSql}
-            AND LOWER(orderstatus) = 'packed';
+            AND LOWER(LTRIM(RTRIM(orderstatus))) = 'packed'
+            AND ISNULL(ordercancelled, 0) <> 1 AND ISNULL(orderdelivered, 0) <> 1
+            AND (ISNULL(isdailymilkuser, -1) <> 0 OR ${PAID_OR_COD_SQL})
+            ${assignmentGuard};
         SELECT @@ROWCOUNT AS affected;
       `);
 
     if (result.recordset[0].affected === 0) {
-      return res.status(409).json({ message: 'Refresh the order and check payment and delivery status.' });
+      return res.status(409).json({ message: 'Order unavailable or already claimed. Refresh; packed groceries must be claimed by a delivery partner.' });
     }
 
     res.json({ message: 'Order marked as out for delivery successfully.' });
@@ -1222,33 +1261,17 @@ router.put('/outfordelivery', async (req, res, next) => {
 });
 
 // PUT - Deliver Order
-// router.put('/deliver', async (req, res, next) => {
-//   try {
-//     const { productorderid, orderdeliveredby, luu } = req.body;
-
-//     if (!productorderid || !orderdeliveredby || !luu) {
-//       return res.status(400).json({
-//         message: 'Product Order ID, delivered by, and luu are required.'
-//       });
-//     }
-
-
-//     if (result.recordset[0].affected === 0) {
-//       return res.status(404).json({ message: 'Order not found.' });
-//     }
-
-//     res.json({ message: 'Order delivered successfully.' });
-
-//   } catch (err) {
-//     console.error("Error delivering order:", err);
-//     next(err);
-//   }
-// });
-
-// PUT - Deliver Order
 router.put('/deliver', async (req, res, next) => {
   try {
-    const { productorderid, orderdeliveredby, luu } = req.body;
+    const productorderid = req.body.productorderid;
+    const driver = isDeliveryRole(req.auth?.role);
+    if (!driver && !isAdminRequest(req)) return res.status(403).json({ message: 'Delivery authorization required.' });
+    const actor = String(req.auth?.userId || '').trim();
+    const orderdeliveredby = driver ? actor : req.body.orderdeliveredby;
+    const luu = actor;
+    const ownershipGuard = driver
+      ? " AND LOWER(LTRIM(RTRIM(mappedpartnerid))) = LOWER(@deliveryPartner) AND (ISNULL(isdailymilkuser, -1) <> 0 OR LOWER(LTRIM(RTRIM(orderoutofdeliveryby))) = LOWER(@deliveryPartner))"
+      : "";
 
     if (!productorderid || !orderdeliveredby || !luu) {
       return res.status(400).json({
@@ -1258,6 +1281,7 @@ router.put('/deliver', async (req, res, next) => {
 
     await poolConnect;
     const result = await pool.request()
+      .input('deliveryPartner', sql.VarChar(sql.MAX), driver ? actor : null)
       .input('productorderid', sql.VarChar(sql.MAX), productorderid)
       .input('orderdeliveredby', sql.VarChar(sql.MAX), orderdeliveredby)
       .input('luu', sql.VarChar(sql.MAX), luu)
@@ -1271,7 +1295,10 @@ router.put('/deliver', async (req, res, next) => {
             lum = DATEADD(MINUTE, 330, GETUTCDATE())
          WHERE productorderid = @productorderid
            AND ${canFulfillSql}
-            AND LOWER(orderstatus) = 'out for delivery';
+            AND LOWER(LTRIM(RTRIM(orderstatus))) = 'out for delivery'
+            AND ISNULL(ordercancelled, 0) <> 1 AND ISNULL(orderdelivered, 0) <> 1
+            AND (ISNULL(isdailymilkuser, -1) <> 0 OR ${PAID_OR_COD_SQL})
+            ${ownershipGuard};
 
         SELECT @@ROWCOUNT AS affected;
       `);
@@ -1326,6 +1353,10 @@ async function cancelProductOrder({
       return { status: 200, message: 'Order is already cancelled.' };
     }
 
+    if (/refund/i.test(order.orderstatus) || order.paymentstatus === 'Refunded') {
+      await transaction.rollback();
+      return { status: 409, message: 'The refund is already being handled.' };
+    }
     if (ordercancelledreason === 'Online payment not completed' &&
         String(order.paymentstatus || '').trim().toLowerCase() === 'paid') {
       await transaction.rollback();
@@ -1337,6 +1368,7 @@ async function cancelProductOrder({
       return { status: 409, message: 'Delivered orders cannot be cancelled.' };
     }
 
+    await releaseHold(transaction, productorderid);
     const stockWasDeducted = Number(order.stockdeducted) === 1;
     let restoredVariants = 0;
 
